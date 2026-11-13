@@ -64,6 +64,8 @@ jobs:
       CACHEFERRET_VERSION: ${{ needs.resolve-version.outputs.version }}
     steps:
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.0
       - uses: actions/setup-python@v7.0.0
         with:
           python-version: '3.12'

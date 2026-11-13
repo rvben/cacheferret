@@ -18,6 +18,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.100.0
           components: rustfmt, clippy
       - name: Run linting
         run: make lint
@@ -33,6 +34,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.0
       - uses: taiki-e/install-action@v2.86.7
         with:
           tool: nextest
