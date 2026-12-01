@@ -63,7 +63,7 @@ jobs:
       CACHEFERRET_TAG: ${{ needs.resolve-version.outputs.tag }}
       CACHEFERRET_VERSION: ${{ needs.resolve-version.outputs.version }}
     steps:
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.100.0
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
