@@ -52,3 +52,7 @@ release-minor:
 
 release-major:
 	vership bump major
+
+.PHONY: prepare-dependency-ci
+prepare-dependency-ci:
+	cargo install --locked --version 0.9.152 cargo-nextest
