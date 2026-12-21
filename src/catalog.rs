@@ -15,6 +15,8 @@ pub(crate) struct ProjectKind {
 #[derive(Debug, Clone)]
 pub(crate) struct GlobalPath {
     pub path: PathBuf,
+    /// Name shown instead of a path that does not say what the cache holds.
+    pub label: Option<String>,
     pub kind: &'static str,
     pub ecosystem: &'static str,
     pub network_restore: bool,
@@ -143,6 +145,13 @@ pub fn catalog() -> Vec<CatalogEntry> {
             "javascript",
             Global,
             "npm content-addressed cache",
+            true
+        ),
+        entry!(
+            "npx-cache",
+            "javascript",
+            Global,
+            "Packages downloaded by npx, one entry per set of packages",
             true
         ),
         entry!(
@@ -392,6 +401,27 @@ pub fn catalog() -> Vec<CatalogEntry> {
             true
         ),
         entry!("renv-library", "r", Project, "renv project library", true),
+        entry!(
+            "trivy-cache",
+            "security",
+            Global,
+            "Trivy vulnerability databases and scan results",
+            true
+        ),
+        blocked_entry!(
+            "huggingface-cache",
+            "ai",
+            Global,
+            "Hugging Face models and datasets (scan only; large downloads that may be gated or removed upstream)",
+            true
+        ),
+        entry!(
+            "homebrew-downloads",
+            "homebrew",
+            Global,
+            "Homebrew downloaded bottles, casks, and sources",
+            true
+        ),
         blocked_entry!(
             "renv-cache",
             "r",
@@ -468,8 +498,8 @@ pub(crate) fn is_tagged_cache(path: &Path) -> bool {
     valid_cachedir_tag(path) && !touches_protected_data(path)
 }
 
-/// Whether removing `path` would reach into a scan-only store or a
-/// rustup home.
+/// Whether removing `path` would reach into a scan-only store, a Hugging Face
+/// home, which holds the access token, or a rustup home.
 pub(crate) fn touches_protected_data(path: &Path) -> bool {
     let Ok(path) = path.canonicalize() else {
         return true;
@@ -481,8 +511,9 @@ pub(crate) fn touches_protected_data(path: &Path) -> bool {
         .into_iter()
         .filter_map(|store| resolved(store.path))
         .any(|store| path.starts_with(&store) || store.starts_with(&path));
-    let around_home = configured_directory("RUSTUP_HOME")
+    let around_home = hugging_face_homes(cache.as_deref())
         .into_iter()
+        .chain(configured_directory("RUSTUP_HOME"))
         .chain(home.map(|home| home.join(".rustup")))
         .filter_map(resolved)
         .any(|home| home.starts_with(&path));
@@ -663,6 +694,30 @@ fn configured_directory(variable: &str) -> Option<PathBuf> {
     std::path::absolute(env::var_os(variable)?).ok()
 }
 
+fn hugging_face_homes(cache: Option<&Path>) -> Vec<PathBuf> {
+    cache
+        .map(|cache| cache.join("huggingface"))
+        .into_iter()
+        .chain(configured_directory("HF_HOME"))
+        .collect()
+}
+
+/// Whether a directory is laid out like a Hugging Face hub cache, with nothing
+/// else next to the downloads.
+fn is_hugging_face_hub(path: &Path) -> bool {
+    let is_download = |child: &PathBuf| {
+        let name = child.file_name().unwrap_or_default().to_string_lossy();
+        ["models--", "datasets--", "spaces--"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    };
+    let children = real_subdirectories(path);
+    children.iter().any(is_download)
+        && children
+            .iter()
+            .all(|child| is_download(child) || child.ends_with("blobs"))
+}
+
 fn cache_dir() -> Option<PathBuf> {
     env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -688,6 +743,19 @@ fn scan_only_stores(home: Option<&Path>, cache: Option<&Path>) -> Vec<GlobalPath
             true,
         ));
     }
+    let hugging_face = |path: PathBuf| global_blocked(path, "huggingface-cache", "ai", true);
+    for home in hugging_face_homes(cache) {
+        // The directory itself also holds the access token.
+        for store in ["hub", "xet", "datasets"] {
+            stores.push(hugging_face(home.join(store)));
+        }
+    }
+    // The variable can name any directory, so its content has to agree.
+    stores.extend(
+        configured_directory("HF_HUB_CACHE")
+            .filter(|path| is_hugging_face_hub(path))
+            .map(hugging_face),
+    );
     stores
 }
 
@@ -763,6 +831,13 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
                 global(mac_caches.join("go-build"), "go-build-cache", "go", false),
                 global(mac_caches.join("composer"), "composer-cache", "php", true),
                 global(mac_caches.join("ccache"), "ccache", "cpp", false),
+                global(mac_caches.join("trivy"), "trivy-cache", "security", true),
+                global(
+                    mac_caches.join("Homebrew/downloads"),
+                    "homebrew-downloads",
+                    "homebrew",
+                    true,
+                ),
                 global(
                     home.join("Library/pnpm/store"),
                     "pnpm-store",
@@ -784,6 +859,7 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
             ]);
         }
 
+        add_npx_caches(home, &mut paths);
         add_ruby_gem_caches(home, &mut paths);
         if cfg!(target_os = "macos") {
             add_xcode_device_support(home, &mut paths);
@@ -804,6 +880,13 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
             global(cache.join("ccache"), "ccache", "cpp", false),
             global(cache.join("zig"), "zig-global-cache", "zig", true),
             global(cache.join("composer"), "composer-cache", "php", true),
+            global(cache.join("trivy"), "trivy-cache", "security", true),
+            global(
+                cache.join("Homebrew/downloads"),
+                "homebrew-downloads",
+                "homebrew",
+                true,
+            ),
         ]);
     }
     if let Some(data) = &data {
@@ -868,6 +951,7 @@ fn global(
 ) -> GlobalPath {
     GlobalPath {
         path,
+        label: None,
         kind,
         ecosystem,
         network_restore,
@@ -884,12 +968,51 @@ fn global_blocked(
 ) -> GlobalPath {
     GlobalPath {
         path,
+        label: None,
         kind,
         ecosystem,
         network_restore,
         cleanable: false,
         minimum_bytes: 0,
     }
+}
+
+/// npx keeps one directory per distinct set of requested packages, named by a
+/// hash of 16 hexadecimal digits, so each is its own cache. The label says what
+/// it holds and keeps the hash, because two can hold the same packages.
+fn add_npx_caches(home: &Path, paths: &mut Vec<GlobalPath>) {
+    let store = home.join(".npm/_npx");
+    if !fs::symlink_metadata(&store).is_ok_and(|metadata| metadata.is_dir()) {
+        return;
+    }
+    for path in real_subdirectories(&store) {
+        let Some(hash) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| name.len() == 16 && name.chars().all(|c| c.is_ascii_hexdigit()))
+        else {
+            continue;
+        };
+        let label =
+            npx_packages(&path).map(|packages| format!("npx {} ({hash})", packages.join(" ")));
+        paths.push(GlobalPath {
+            label,
+            ..global(path, "npx-cache", "javascript", true)
+        });
+    }
+}
+
+/// The packages npx installed in `directory`, or `None` when its manifest does
+/// not say.
+fn npx_packages(directory: &Path) -> Option<Vec<String>> {
+    let manifest = read_regular_file(&directory.join("package.json"))?;
+    let manifest: serde_json::Value = serde_json::from_str(&manifest).ok()?;
+    let packages: Vec<String> = manifest["dependencies"]
+        .as_object()?
+        .keys()
+        .cloned()
+        .collect();
+    (!packages.is_empty()).then_some(packages)
 }
 
 /// Visible directories in `parent`, sorted, without following links.
@@ -973,6 +1096,7 @@ mod tests {
     fn potentially_irreplaceable_shared_stores_are_scan_only() {
         let entries = catalog();
         for kind in [
+            "huggingface-cache",
             "maven-repository",
             "renv-cache",
             "macos-temporary-workspace",
@@ -986,9 +1110,12 @@ mod tests {
     fn rebuildable_tool_downloads_are_cleanable() {
         let entries = catalog();
         for kind in [
+            "homebrew-downloads",
             "jetbrains-plugin-verifier-cache",
+            "npx-cache",
             "playwright-cache",
             "pre-commit-cache",
+            "trivy-cache",
         ] {
             let entry = entries.iter().find(|entry| entry.kind == kind).unwrap();
             assert!(entry.cleanable, "{kind} should be cleanable");
@@ -1000,23 +1127,84 @@ mod tests {
     }
 
     #[test]
+    fn npx_lists_one_labelled_entry_per_command() {
+        let home = tempfile::tempdir().unwrap();
+        let npx = home.path().join(".npm/_npx");
+        for (hash, manifest) in [
+            (
+                "111111111111111a",
+                Some(r#"{"dependencies":{"@scope/tool":"^1.0.0"}}"#),
+            ),
+            (
+                "222222222222222b",
+                Some(r#"{"dependencies":{"one":"1","two":"2"}}"#),
+            ),
+            ("333333333333333c", Some("{ not json")),
+            ("444444444444444d", None),
+        ] {
+            fs::create_dir_all(npx.join(hash)).unwrap();
+            if let Some(manifest) = manifest {
+                fs::write(npx.join(hash).join("package.json"), manifest).unwrap();
+            }
+        }
+        fs::write(npx.join("file"), "").unwrap();
+        fs::create_dir_all(npx.join("project")).unwrap();
+
+        let mut paths = Vec::new();
+        add_npx_caches(home.path(), &mut paths);
+
+        let entries: Vec<(PathBuf, Option<&str>)> = paths
+            .iter()
+            .map(|entry| (entry.path.clone(), entry.label.as_deref()))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                (
+                    npx.join("111111111111111a"),
+                    Some("npx @scope/tool (111111111111111a)")
+                ),
+                (
+                    npx.join("222222222222222b"),
+                    Some("npx one two (222222222222222b)")
+                ),
+                (npx.join("333333333333333c"), None),
+                (npx.join("444444444444444d"), None),
+            ]
+        );
+    }
+
+    #[test]
     fn a_pipe_in_place_of_a_file_does_not_stall_a_scan() {
         let temp = tempfile::tempdir().unwrap();
         let directory = temp.path().to_path_buf();
-        let path = {
+        for name in ["package.json", CACHEDIR_TAG] {
             use std::os::unix::ffi::OsStrExt;
-            std::ffi::CString::new(directory.join(CACHEDIR_TAG).as_os_str().as_bytes()).unwrap()
-        };
-        // SAFETY: `path` is a valid NUL-terminated string for the whole call.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            let path = std::ffi::CString::new(directory.join(name).as_os_str().as_bytes()).unwrap();
+            // SAFETY: `path` is a valid NUL-terminated string for the whole call.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(valid_cachedir_tag(&directory));
+            let _ = tx.send((npx_packages(&directory), valid_cachedir_tag(&directory)));
         });
         assert_eq!(
             rx.recv_timeout(std::time::Duration::from_secs(20)),
-            Ok(false)
+            Ok((None, false))
         );
+    }
+
+    #[test]
+    fn a_linked_npx_store_is_not_listed() {
+        let home = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::create_dir_all(elsewhere.path().join("0123456789abcdef")).unwrap();
+        fs::create_dir_all(home.path().join(".npm")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), home.path().join(".npm/_npx")).unwrap();
+
+        let mut paths = Vec::new();
+        add_npx_caches(home.path(), &mut paths);
+        assert!(paths.is_empty());
     }
 
     #[test]

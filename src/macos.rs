@@ -121,6 +121,7 @@ fn is_control_directory(path: &Path) -> bool {
 fn candidate(path: PathBuf, kind: &'static str, cleanable: bool, minimum_bytes: u64) -> GlobalPath {
     GlobalPath {
         path,
+        label: None,
         kind,
         ecosystem: "macos",
         network_restore: false,

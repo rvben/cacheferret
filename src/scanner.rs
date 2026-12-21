@@ -27,6 +27,7 @@ struct RawCandidate {
     ecosystem: String,
     scope: CacheScope,
     path: PathBuf,
+    label: Option<String>,
     anchor: PathBuf,
     network_restore: bool,
     cleanable: bool,
@@ -333,6 +334,7 @@ fn global_candidate(global: &GlobalPath) -> RawCandidate {
         ecosystem: global.ecosystem.to_owned(),
         scope: CacheScope::Global,
         path: global.path.clone(),
+        label: global.label.clone(),
         anchor: global
             .path
             .parent()
@@ -409,6 +411,7 @@ where
         ecosystem: found.ecosystem.to_owned(),
         scope: CacheScope::Project,
         path: canonical,
+        label: None,
         anchor: anchor.clone(),
         network_restore: found.network_restore,
         cleanable: true,
@@ -453,6 +456,7 @@ fn project_candidates(
         ecosystem: found.ecosystem.to_owned(),
         scope: CacheScope::Project,
         path,
+        label: None,
         anchor: root.to_path_buf(),
         network_restore: found.network_restore,
         cleanable: true,
@@ -549,7 +553,7 @@ fn measure_candidate(raw: RawCandidate, protect_days: u64, now: u64) -> Option<C
         ecosystem: raw.ecosystem,
         scope: raw.scope,
         path: raw.path,
-        label: None,
+        label: raw.label,
         bytes: measurement.bytes,
         allocated_bytes: measurement.allocated_bytes,
         modified_unix,
@@ -775,6 +779,7 @@ mod tests {
             fs::create_dir(&path).unwrap();
             GlobalPath {
                 path,
+                label: None,
                 kind: "test",
                 ecosystem: "test",
                 network_restore,
@@ -1382,6 +1387,7 @@ mod tests {
             ecosystem: "macos".to_owned(),
             scope: CacheScope::Global,
             path: workspace,
+            label: None,
             anchor: temp.path().to_path_buf(),
             network_restore: false,
             cleanable: false,

@@ -2013,6 +2013,66 @@ fn a_cache_tag_does_not_make_a_toolchain_a_project_cache() {
 }
 
 #[test]
+fn a_cache_tag_does_not_make_a_scan_only_store_cleanable() {
+    let home = tempfile::tempdir().unwrap();
+    let hub = home.path().join(".cache/huggingface/hub");
+    let configured = home.path().join("models/hub");
+    let control = home.path().join("tagged");
+    for directory in [&hub, &hub.join("inner"), &configured, &control] {
+        fs::create_dir_all(directory).unwrap();
+        fs::write(directory.join("CACHEDIR.TAG"), TAG).unwrap();
+        fs::write(directory.join("data"), [1_u8; 64]).unwrap();
+    }
+    let paths = |args: &[&str]| -> Vec<(String, bool)> {
+        let out = Command::new(BIN)
+            .args(["scan", "--root"])
+            .arg(home.path())
+            .args(args)
+            .env("HOME", home.path())
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("HF_HUB_CACHE")
+            .env("HF_HOME", home.path().join("models"))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let scan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut found: Vec<(String, bool)> = scan["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                let path = std::path::Path::new(item["path"].as_str().unwrap());
+                (
+                    path.canonicalize()
+                        .unwrap()
+                        .strip_prefix(home.path().canonicalize().unwrap())
+                        .unwrap()
+                        .display()
+                        .to_string(),
+                    item["cleanable"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        found.sort();
+        found
+    };
+
+    let only_control = [("tagged".to_owned(), true)];
+    assert_eq!(paths(&["--scope", "project"]), only_control);
+    assert_eq!(
+        paths(&["--scope", "all", "--kind", "cachedir-tag"]),
+        only_control
+    );
+    assert_eq!(
+        paths(&["--scope", "all", "--kind", "huggingface-cache"]),
+        [
+            (".cache/huggingface/hub".to_owned(), false),
+            ("models/hub".to_owned(), false),
+        ]
+    );
+}
+
+#[test]
 #[cfg(unix)]
 fn a_text_scan_shows_the_toolchain_caveat_before_many_unreadable_directories() {
     let fixture = RustupFixture::new(None);
@@ -2126,6 +2186,89 @@ fn a_text_scan_shows_the_split_and_every_reason() {
             "{}",
             out.stdout
         );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_tag_never_offers_a_directory_around_protected_data() {
+    let home = tempfile::tempdir().unwrap();
+    let rustup = home.path().join("around-rustup/rustup");
+    let hugging_face = home.path().join("hugging-face");
+    let control = home.path().join("tagged");
+    for directory in [&rustup, &hugging_face, &control] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    fs::write(hugging_face.join("token"), "secret").unwrap();
+    for tagged in [rustup.parent().unwrap(), &hugging_face, &control] {
+        fs::write(tagged.join("CACHEDIR.TAG"), TAG).unwrap();
+    }
+
+    let out = Command::new(BIN)
+        .args(["scan", "--scope", "project", "--root"])
+        .arg(home.path())
+        .env("HOME", home.path())
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("HF_HUB_CACHE")
+        .env("HF_HOME", &hugging_face)
+        .env("RUSTUP_HOME", &rustup)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let scan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(scan["total"], 1, "{scan}");
+    let path = scan["items"][0]["path"].as_str().unwrap();
+    assert!(path.ends_with("/tagged"), "{scan}");
+}
+
+#[test]
+fn a_configured_hub_cache_is_only_listed_when_it_looks_like_one() {
+    let home = tempfile::tempdir().unwrap();
+    let configured = home.path().join("Projects");
+    fs::create_dir_all(configured.join("app")).unwrap();
+    fs::write(configured.join("app/notes"), "mine").unwrap();
+    let total = || {
+        let out = Command::new(BIN)
+            .args(["scan", "--scope", "global", "--kind", "huggingface-cache"])
+            .env("HOME", home.path())
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("HF_HOME")
+            .env("HF_HUB_CACHE", &configured)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let scan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        scan["total"].as_u64().unwrap()
+    };
+    assert_eq!(total(), 0);
+    fs::create_dir(configured.join("models--example--demo")).unwrap();
+    assert_eq!(total(), 0, "a project next to the downloads is not a cache");
+    fs::rename(configured.join("app"), configured.join("blobs")).unwrap();
+    assert_eq!(total(), 1);
+}
+
+#[test]
+fn a_tag_never_offers_a_directory_around_a_relative_home() {
+    for (variable, listed) in [("RUSTUP_HOME", 0), ("HF_HOME", 0), ("UNRELATED", 1)] {
+        let work = tempfile::tempdir().unwrap();
+        let around = work.path().join("around");
+        fs::create_dir_all(around.join("tool-home")).unwrap();
+        fs::write(around.join("CACHEDIR.TAG"), TAG).unwrap();
+        fs::write(around.join("tool-home/token"), "secret").unwrap();
+        let out = Command::new(BIN)
+            .args(["scan", "--scope", "project", "--root", "."])
+            .current_dir(work.path())
+            .env("HOME", work.path())
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("HF_HUB_CACHE")
+            .env_remove("HF_HOME")
+            .env_remove("RUSTUP_HOME")
+            .env(variable, "around/tool-home")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let scan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(scan["total"], listed, "{variable}: {scan}");
     }
 }
 

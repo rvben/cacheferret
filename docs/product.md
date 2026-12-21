@@ -241,7 +241,8 @@ Out of scope unless deliberately designed later:
   and packaging are intentionally supported.
 
 Maven's local repository and the shared renv cache are scan-only because they
-may contain or back state that is not safely reproducible.
+may contain or back state that is not safely reproducible. Hugging Face
+downloads are scan-only because their source can be gated or removed.
 
 ## Brand Commitments
 

@@ -197,7 +197,7 @@ release covers:
 | --- | --- | --- |
 | Rust | Cargo `target/`, and the incremental compilation cache inside it | Cargo registry and git checkouts, and each installed rustup toolchain that is not the default, an override or `RUSTUP_TOOLCHAIN` (removed with `rustup toolchain uninstall`; scan-only while a scanned project pins it) |
 | Python | virtualenvs, bytecode, pytest, mypy, Ruff, tox, nox | pip, uv, and pre-commit/prek |
-| JavaScript | `node_modules` | npm, pnpm, Bun, Deno, and Playwright |
+| JavaScript | `node_modules` | npm, npx (one entry per set of packages), pnpm, Bun, Deno, and Playwright |
 | Go | — | compiler and module caches |
 | JVM/Android | Gradle output and project cache, Maven `target/` | Gradle and Plugin Verifier; Maven repository (scan-only) |
 | .NET | `bin/`, `obj/` | NuGet packages |
@@ -209,6 +209,9 @@ release covers:
 | Haskell | Stack and Cabal project output | Stack and Cabal stores |
 | Terraform/R | modules, providers, renv project libraries | configured provider; renv cache (scan-only) |
 | macOS | — | Chrome signing clones, temporary build caches, and large temporary workspaces (scan-only) |
+| Homebrew | - | downloaded bottles, casks, and sources; installed versions are not touched |
+| AI | - | Hugging Face models and datasets (scan-only) |
+| Security | - | Trivy databases and scan results |
 | Other | any directory with a valid `CACHEDIR.TAG` | — |
 
 Docker build data is intentionally not treated as a directory cache.
@@ -228,7 +231,11 @@ offered for removal. A scan that does not cover the default project roots,
 such as `--scope global`, warns that a project elsewhere may still use a listed
 toolchain.
 
-A `CACHEDIR.TAG` never makes a scan-only store or a rustup home cleanable.
+Hugging Face downloads are scan-only because models can be gated or removed
+upstream, and the access token stored next to them is never touched. Locations
+set through `HF_HOME` are covered too, and so is `HF_HUB_CACHE` when it holds
+nothing but Hugging Face downloads. A `CACHEDIR.TAG` never makes a scan-only
+store or a rustup home cleanable.
 
 The Maven local repository is scan-only because it may contain unpublished
 locally installed artifacts. The shared renv cache is scan-only because project

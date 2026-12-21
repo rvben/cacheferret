@@ -75,7 +75,7 @@ text output, and JSON schema.
 | Storage owner | Native inspection or cleanup | CacheFerret direction |
 | --- | --- | --- |
 | Docker | [`docker system df`](https://docs.docker.com/reference/cli/docker/system/df/), plus resource-specific `docker builder/image/container/volume prune` commands | Ordinary build-cache prune and per-image removal of unused tagged images are implemented. Never delete Docker's data root; keep containers, volumes, and untagged images inspection-only until each boundary is designed. |
-| Homebrew | [`brew cleanup --dry-run` and `brew cleanup`](https://docs.brew.sh/Manpage#cleanup-options-formulacask) | Good native-prune candidate because Homebrew owns download, version, and lock-file state. Keep autoremove separate from cache cleanup. |
+| Homebrew | [`brew cleanup --dry-run` and `brew cleanup`](https://docs.brew.sh/Manpage#cleanup-options-formulacask) | Downloads are implemented as a plain cache directory (`homebrew-downloads`), which Homebrew recreates on the next fetch. `brew cleanup` is not used because it also removes old installed versions and has no downloads-only mode. |
 | pip | [`pip cache info`, `remove`, and `purge`](https://pip.pypa.io/en/stable/cli/pip_cache/) | A whole-cache action can use pip. Exact subdirectories can remain direct only while their boundaries are stable and validated. |
 | uv | [`uv cache clean` and `uv cache prune`](https://docs.astral.sh/uv/concepts/cache/#clearing-the-cache) | Prefer `prune` for garbage collection; expose full clean as the broader, download-backed action. |
 | pnpm | [`pnpm store status` and `pnpm store prune`](https://pnpm.io/cli/store) | Strong native-prune candidate because the content-addressed store owns package references. |
