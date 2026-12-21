@@ -2368,3 +2368,94 @@ fn a_refusal_without_a_terminal_counts_a_nested_cache_once() {
         "{stderr}"
     );
 }
+
+/// Kinds and paths below `home` that a scan of it lists, sorted by path.
+fn listed_caches(home: &std::path::Path, scope: &str) -> Vec<(String, String)> {
+    let home = home.canonicalize().unwrap();
+    let out = Command::new(BIN)
+        .args(["scan", "--scope", scope, "--root"])
+        .arg(&home)
+        .env("HOME", &home)
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("HF_HUB_CACHE")
+        .env_remove("HF_HOME")
+        .env_remove("RUSTUP_HOME")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let scan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mut found: Vec<_> = scan["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| {
+            let path = std::path::Path::new(item["path"].as_str()?);
+            // Temporary storage of the machine is listed as well.
+            let path = path.strip_prefix(&home).ok()?.display().to_string();
+            Some((path, item["kind"].as_str()?.to_owned()))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn write_all(home: &std::path::Path, files: &[&str]) {
+    for file in files {
+        let path = home.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "content").unwrap();
+    }
+}
+
+fn expected(caches: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut caches: Vec<_> = caches
+        .iter()
+        .map(|(path, kind)| ((*path).to_owned(), (*kind).to_owned()))
+        .collect();
+    caches.sort();
+    caches
+}
+
+#[test]
+#[cfg(unix)]
+fn unstaged_changes_saved_by_prek_are_not_a_cache() {
+    let home = tempfile::tempdir().unwrap();
+    let caches = ["cache", "hooks", "repos", "tools"].map(|part| format!(".cache/prek/{part}"));
+    for path in &caches {
+        write_all(home.path(), &[&format!("{path}/data")]);
+    }
+    write_all(home.path(), &[".cache/prek/patches/1-2.patch"]);
+
+    let caches: Vec<_> = caches
+        .iter()
+        .map(|path| (path.as_str(), "pre-commit-cache"))
+        .collect();
+    assert_eq!(listed_caches(home.path(), "global"), expected(&caches));
+}
+
+#[test]
+#[cfg(unix)]
+fn caches_below_a_linked_tool_directory_are_left_alone() {
+    let home = tempfile::tempdir().unwrap();
+    write_all(
+        home.path(),
+        &[
+            "work/repos/source",
+            "work/cache/source",
+            "work/downloads/source",
+            ".cache/uv/data",
+        ],
+    );
+    for tool in ["prek", "Homebrew"] {
+        std::os::unix::fs::symlink(
+            home.path().join("work"),
+            home.path().join(".cache").join(tool),
+        )
+        .unwrap();
+    }
+
+    assert_eq!(
+        listed_caches(home.path(), "global"),
+        expected(&[(".cache/uv", "uv-cache")])
+    );
+}

@@ -130,7 +130,7 @@ pub fn catalog() -> Vec<CatalogEntry> {
             "pre-commit-cache",
             "python",
             Global,
-            "pre-commit and prek hook environments",
+            "pre-commit and prek hook environments and downloads",
             true
         ),
         entry!(
@@ -724,6 +724,28 @@ fn cache_dir() -> Option<PathBuf> {
         .or_else(|| home_dir().map(|home| home.join(".cache")))
 }
 
+/// The parts of a tool's directory that can be rebuilt. Like a cache that is a
+/// symbolic link itself, one below a linked directory is left alone.
+fn parts_of(
+    tool: &Path,
+    parts: &[&str],
+    kind: &'static str,
+    ecosystem: &'static str,
+) -> Vec<GlobalPath> {
+    parts
+        .iter()
+        .map(|part| tool.join(part))
+        .filter(|path| {
+            !path
+                .ancestors()
+                .skip(1)
+                .take_while(|directory| directory.starts_with(tool))
+                .any(Path::is_symlink)
+        })
+        .map(|path| global(path, kind, ecosystem, true))
+        .collect()
+}
+
 /// Shared stores that may hold what cannot be downloaded again.
 fn scan_only_stores(home: Option<&Path>, cache: Option<&Path>) -> Vec<GlobalPath> {
     let mut stores = Vec::new();
@@ -833,12 +855,6 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
                 global(mac_caches.join("ccache"), "ccache", "cpp", false),
                 global(mac_caches.join("trivy"), "trivy-cache", "security", true),
                 global(
-                    mac_caches.join("Homebrew/downloads"),
-                    "homebrew-downloads",
-                    "homebrew",
-                    true,
-                ),
-                global(
                     home.join("Library/pnpm/store"),
                     "pnpm-store",
                     "javascript",
@@ -874,20 +890,34 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
             global(cache.join("pip"), "pip-cache", "python", true),
             global(cache.join("uv"), "uv-cache", "python", true),
             global(cache.join("pre-commit"), "pre-commit-cache", "python", true),
-            global(cache.join("prek"), "pre-commit-cache", "python", true),
             global(cache.join("deno"), "deno-cache", "javascript", true),
             global(cache.join("go-build"), "go-build-cache", "go", false),
             global(cache.join("ccache"), "ccache", "cpp", false),
             global(cache.join("zig"), "zig-global-cache", "zig", true),
             global(cache.join("composer"), "composer-cache", "php", true),
             global(cache.join("trivy"), "trivy-cache", "security", true),
-            global(
-                cache.join("Homebrew/downloads"),
-                "homebrew-downloads",
-                "homebrew",
-                true,
-            ),
         ]);
+    }
+    if let Some(cache) = &cache {
+        // The unstaged changes prek sets aside while hooks run are in `patches`.
+        paths.extend(parts_of(
+            &cache.join("prek"),
+            &["cache", "hooks", "repos", "tools"],
+            "pre-commit-cache",
+            "python",
+        ));
+    }
+    let mac_caches = home
+        .as_ref()
+        .filter(|_| cfg!(target_os = "macos"))
+        .map(|home| home.join("Library/Caches"));
+    for caches in mac_caches.iter().chain(&cache) {
+        paths.extend(parts_of(
+            &caches.join("Homebrew"),
+            &["downloads"],
+            "homebrew-downloads",
+            "homebrew",
+        ));
     }
     if let Some(data) = &data {
         paths.push(global(
