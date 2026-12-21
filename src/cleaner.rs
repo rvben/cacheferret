@@ -190,6 +190,20 @@ where
 /// Lock files Cargo holds exclusively for as long as a build of a profile runs.
 const CARGO_LOCK_FILES: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
 
+/// A Cargo build lock, released when dropped.
+///
+/// Closing the file is not enough to release it: a child process that another
+/// thread starts meanwhile holds a copy of the descriptor until it runs its
+/// program, and the lock lives as long as any copy. Unlocking ends it for all.
+struct BuildLock(fs::File);
+
+impl Drop for BuildLock {
+    fn drop(&mut self) {
+        // The lock still ends with the last copy of the descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Run `action` while holding every Cargo build lock that guards a Cargo
 /// cache, or refuse without running it when a lock is busy.
 ///
@@ -207,7 +221,7 @@ fn with_cargo_build_locks<T>(
     Ok(action())
 }
 
-fn cargo_build_locks(candidate: &CacheCandidate) -> Result<Vec<fs::File>, String> {
+fn cargo_build_locks(candidate: &CacheCandidate) -> Result<Vec<BuildLock>, String> {
     let profiles: Vec<PathBuf> = match candidate.kind.as_str() {
         "cargo-incremental" => candidate
             .path
@@ -244,7 +258,7 @@ fn cargo_build_locks(candidate: &CacheCandidate) -> Result<Vec<fs::File>, String
                     ));
                 }
             }
-            held.push(file);
+            held.push(BuildLock(file));
         }
     }
     Ok(held)
@@ -478,10 +492,29 @@ mod tests {
     }
 
     /// Hold one of Cargo's lock files the way a running build does.
-    fn hold_build_lock(path: &Path) -> fs::File {
+    fn hold_build_lock(path: &Path) -> BuildLock {
         let file = fs::File::open(path).unwrap();
         file.try_lock().unwrap();
-        file
+        BuildLock(file)
+    }
+
+    #[test]
+    fn a_build_lock_ends_while_a_copy_of_its_file_is_still_open() {
+        let temp = tempdir().unwrap();
+        let target = cargo_project(temp.path());
+        let candidates = scan(temp.path(), &["cargo-target"]);
+        let held = cargo_build_locks(&candidates[0]).unwrap();
+        assert!(!held.is_empty());
+        let copies: Vec<fs::File> = held
+            .iter()
+            .map(|lock| lock.0.try_clone().unwrap())
+            .collect();
+
+        drop(held);
+
+        assert!(cargo_build_locks(&candidates[0]).is_ok());
+        drop(copies);
+        assert!(target.is_dir());
     }
 
     #[test]
