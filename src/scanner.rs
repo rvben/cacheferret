@@ -1,17 +1,24 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
+use rayon::{Scope, ScopeFifo};
 use walkdir::WalkDir;
 
-use crate::catalog::{GlobalPath, ProjectKind, global_paths, identify_project_cache};
+use crate::catalog::{
+    CACHEDIR_TAG, GlobalPath, ProjectKind, global_paths, identify_named_cache,
+    identify_project_cache, identify_tagged_cache,
+};
 use crate::model::{FileIdentity, TreeFingerprint};
+use crate::native::Planned;
+use crate::rustup::{PinCoverage, ProjectPins};
 use crate::{
     CacheCandidate, CacheScope, DiscoveredCache, DiscoveryEvent, DiscoveryOptions, Error,
-    ScanReport, catalog, native,
+    ScanReport, ScopeFilter, catalog, default_roots, native, rustup,
 };
 
 #[derive(Debug, Clone)]
@@ -28,77 +35,7 @@ struct RawCandidate {
 
 /// Discover and size every matching cache.
 pub fn discover(options: &DiscoveryOptions) -> Result<ScanReport, Error> {
-    validate_kinds(&options.kinds)?;
-    let roots = canonical_project_roots(options)?;
-    let wanted: HashSet<&str> = options.kinds.iter().map(String::as_str).collect();
-    let wants_kind = |kind: &str| wanted.is_empty() || wanted.contains(kind);
-    let globals = if options.scope.includes(CacheScope::Global) {
-        global_paths()
-    } else {
-        Vec::new()
-    };
-    let mut raw = Vec::new();
-    let mut warnings = Vec::new();
-
-    if options.scope.includes(CacheScope::Project) {
-        for root in &roots {
-            scan_project_root(root, &wants_kind, &mut raw, &mut warnings);
-        }
-    }
-
-    if options.scope.includes(CacheScope::Global) {
-        for global in globals {
-            if !wants_kind(global.kind) {
-                continue;
-            }
-            let Ok(metadata) = fs::symlink_metadata(&global.path) else {
-                continue;
-            };
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                continue;
-            }
-            let anchor = global
-                .path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| global.path.clone());
-            raw.push(RawCandidate {
-                kind: global.kind.to_owned(),
-                ecosystem: global.ecosystem.to_owned(),
-                scope: CacheScope::Global,
-                path: global.path,
-                anchor,
-                network_restore: global.network_restore,
-                cleanable: global.cleanable,
-                minimum_bytes: global.minimum_bytes,
-            });
-        }
-    }
-
-    deduplicate(&mut raw);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
-    let mut candidates: Vec<CacheCandidate> = raw
-        .into_par_iter()
-        .filter_map(|raw| measure_candidate(raw, options.protect_days, now))
-        .collect();
-    if options.scope.includes(CacheScope::Global) {
-        let (native, native_warnings) = native::discover(&wants_kind, options.protect_days, now);
-        candidates.extend(native);
-        warnings.extend(native_warnings);
-    }
-    candidates.sort_by(|left, right| {
-        right
-            .bytes
-            .cmp(&left.bytes)
-            .then_with(|| left.path.cmp(&right.path))
-    });
-
-    Ok(ScanReport {
-        candidates,
-        warnings,
-    })
+    discover_with_progress(options, |_| {})
 }
 
 /// Discover caches while reporting recognized and fully measured entries.
@@ -129,145 +66,281 @@ pub fn discover_with_progress_prioritized<F>(
 where
     F: Fn(DiscoveryEvent) + Sync,
 {
-    discover_with_progress_with_limit(options, priority_paths, measurement_task_limit(), progress)
-}
-
-fn discover_with_progress_with_limit<F>(
-    options: &DiscoveryOptions,
-    priority_paths: &[PathBuf],
-    task_limit: usize,
-    progress: F,
-) -> Result<ScanReport, Error>
-where
-    F: Fn(DiscoveryEvent) + Sync,
-{
     validate_kinds(&options.kinds)?;
     let roots = canonical_project_roots(options)?;
     let wanted: HashSet<&str> = options.kinds.iter().map(String::as_str).collect();
     let wants_kind = |kind: &str| wanted.is_empty() || wanted.contains(kind);
-    let globals = if options.scope.includes(CacheScope::Global) {
+    let includes_global = options.scope.includes(CacheScope::Global);
+    let globals = if includes_global {
         global_paths()
     } else {
         Vec::new()
     };
-    let mut warnings = Vec::new();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
-    let candidates = Mutex::new(Vec::new());
-    let mut seen = HashSet::new();
-    let task_limit = task_limit.max(1);
-    let (token_tx, token_rx) = mpsc::sync_channel(task_limit);
-    let token_rx = Mutex::new(token_rx);
-    for _ in 0..task_limit {
-        token_tx.send(()).expect("token channel is open");
-    }
+    let scan = Scan {
+        wants_kind: &wants_kind,
+        progress: &progress,
+        protect_days: options.protect_days,
+        now: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs()),
+        seen: Mutex::default(),
+        candidates: Mutex::default(),
+        warnings: Mutex::default(),
+        pin_files: Mutex::default(),
+    };
 
-    let native_result = Mutex::new((Vec::new(), Vec::new()));
-    rayon::scope(|scope| {
-        if options.scope.includes(CacheScope::Global) {
-            let (wants_kind, native_result, progress) = (&wants_kind, &native_result, &progress);
-            scope.spawn(move |_| {
-                let found =
-                    native::discover_with_progress(wants_kind, options.protect_days, now, progress);
-                *native_result
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = found;
+    // Measurements run first in, first out, so prioritized paths and global
+    // caches are measured ahead of what the crawl finds later.
+    rayon::scope_fifo(|measuring| {
+        if includes_global {
+            let scan = &scan;
+            measuring.spawn_fifo(move |_| {
+                scan.measure_native(native::plan_simulators(scan.wants_kind));
             });
         }
-        let mut dispatch = |raw: RawCandidate| {
-            let key = raw.path.canonicalize().unwrap_or_else(|_| raw.path.clone());
-            if !seen.insert(key) {
-                return;
-            }
-
-            progress(DiscoveryEvent::Discovered(discovered_cache(&raw)));
-            if token_rx
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .recv()
-                .is_err()
-            {
-                return;
-            }
-            let candidates = &candidates;
-            let progress = &progress;
-            let token_tx = &token_tx;
-            scope.spawn(move |_| {
-                let path = raw.path.clone();
-                if let Some(candidate) = measure_candidate(raw, options.protect_days, now) {
-                    progress(DiscoveryEvent::Measured(Box::new(candidate.clone())));
-                    candidates
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .push(candidate);
-                } else {
-                    progress(DiscoveryEvent::Skipped { path });
-                }
-                let _ = token_tx.send(());
-            });
-        };
-        let mut warn = |warning: String| {
-            progress(DiscoveryEvent::Warning(warning.clone()));
-            warnings.push(warning);
-        };
-
         for path in priority_paths {
             if let Some(raw) =
                 prioritized_candidate(path, &roots, &globals, options.scope, &wants_kind)
             {
-                dispatch(raw);
+                scan.dispatch(raw, measuring);
             }
         }
-
-        if options.scope.includes(CacheScope::Global) {
-            for global in globals {
-                if !wants_kind(global.kind) {
-                    continue;
-                }
-                let Ok(metadata) = fs::symlink_metadata(&global.path) else {
-                    continue;
-                };
-                if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                    continue;
-                }
-                let anchor = global
-                    .path
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| global.path.clone());
-                dispatch(RawCandidate {
-                    kind: global.kind.to_owned(),
-                    ecosystem: global.ecosystem.to_owned(),
-                    scope: CacheScope::Global,
-                    path: global.path,
-                    anchor,
-                    network_restore: global.network_restore,
-                    cleanable: global.cleanable,
-                    minimum_bytes: global.minimum_bytes,
+        for global in &globals {
+            if wants_kind(global.kind) && is_real_directory(&global.path) {
+                scan.dispatch(global_candidate(global), measuring);
+            }
+        }
+        rayon::scope(|crawling| {
+            for root in &roots {
+                let scan = &scan;
+                crawling.spawn(move |crawling| {
+                    scan.crawl(root.clone(), root, crawling, measuring);
                 });
             }
-        }
-
-        for root in &roots {
-            scan_project_root_progressive(root, &wants_kind, &mut dispatch, &mut warn);
+        });
+        // Whether a toolchain is in use depends on the pins of every project,
+        // so toolchains are only planned once the crawl is complete.
+        if includes_global && wants_kind(rustup::KIND) {
+            let pins = scan.project_pins(&roots, &globals, options.scope);
+            scan.measure_native(rustup::plan(&pins));
         }
     });
 
-    let mut candidates = candidates
-        .into_inner()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (native_candidates, native_warnings) = native_result
-        .into_inner()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    candidates.extend(native_candidates);
-    warnings.extend(native_warnings);
+    let mut candidates = into_inner(scan.candidates);
+    let mut warnings = into_inner(scan.warnings);
     sort_candidates(&mut candidates);
-
+    warnings.sort();
     Ok(ScanReport {
         candidates,
         warnings,
     })
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn into_inner<T>(mutex: Mutex<T>) -> T {
+    mutex
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// State shared by the concurrent parts of one scan.
+struct Scan<'a> {
+    wants_kind: &'a (dyn Fn(&str) -> bool + Sync),
+    progress: &'a (dyn Fn(DiscoveryEvent) + Sync),
+    protect_days: u64,
+    now: u64,
+    seen: Mutex<HashSet<PathBuf>>,
+    candidates: Mutex<Vec<CacheCandidate>>,
+    warnings: Mutex<Vec<String>>,
+    /// Where crawled projects pin a Rust toolchain, or would.
+    pin_files: Mutex<Vec<PathBuf>>,
+}
+
+impl Scan<'_> {
+    fn warn(&self, warning: String) {
+        (self.progress)(DiscoveryEvent::Warning(warning.clone()));
+        lock(&self.warnings).push(warning);
+    }
+
+    /// Report a recognized cache and queue its measurement, once per path.
+    fn dispatch<'scope>(&'scope self, raw: RawCandidate, measuring: &ScopeFifo<'scope>) {
+        let key = raw.path.canonicalize().unwrap_or_else(|_| raw.path.clone());
+        if !lock(&self.seen).insert(key) {
+            return;
+        }
+        (self.progress)(DiscoveryEvent::Discovered(discovered_cache(&raw)));
+        measuring.spawn_fifo(move |_| {
+            let path = raw.path.clone();
+            self.finish(path, measure_candidate(raw, self.protect_days, self.now));
+        });
+    }
+
+    fn finish(&self, path: PathBuf, measured: Option<CacheCandidate>) {
+        if let Some(candidate) = measured {
+            (self.progress)(DiscoveryEvent::Measured(Box::new(candidate.clone())));
+            lock(&self.candidates).push(candidate);
+        } else {
+            (self.progress)(DiscoveryEvent::Skipped { path });
+        }
+    }
+
+    /// Report and measure entries that a native tool manages.
+    fn measure_native(&self, (planned, warnings): (Vec<Planned>, Vec<String>)) {
+        for warning in warnings {
+            self.warn(warning);
+        }
+        for item in &planned {
+            (self.progress)(DiscoveryEvent::Discovered(native::discovered(item)));
+        }
+        planned.into_par_iter().for_each(|item| {
+            let path = item.path.clone();
+            self.finish(path, native::measure(item, self.protect_days, self.now));
+        });
+    }
+
+    /// Search one directory for caches, queueing its subdirectories. The search
+    /// never follows a symbolic link and never enters a recognized cache.
+    fn crawl<'crawl, 'scope: 'crawl>(
+        &'scope self,
+        directory: PathBuf,
+        root: &'crawl Path,
+        crawling: &Scope<'crawl>,
+        measuring: &'crawl ScopeFifo<'scope>,
+    ) {
+        let dispatch = |found| {
+            for candidate in project_candidates(&directory, found, root, self.wants_kind) {
+                self.dispatch(candidate, measuring);
+            }
+        };
+        if let Some(found) = identify_named_cache(&directory) {
+            dispatch(found);
+            return;
+        }
+        let warn = |error: std::io::Error| self.warn(format!("{}: {error}", directory.display()));
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) => {
+                warn(error);
+                // A directory that cannot be listed can still be used by name.
+                lock(&self.pin_files).extend(
+                    rustup::pin_files_in(&directory).filter(|file| fs::metadata(file).is_ok()),
+                );
+                return;
+            }
+        };
+        let mut subdirectories = Vec::new();
+        let mut may_hold_pins = false;
+        let mut tagged = false;
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    warn(error);
+                    continue;
+                }
+            };
+            let name = entry.file_name();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => {
+                    if !is_control_directory(&name) {
+                        subdirectories.push(entry.path());
+                    }
+                }
+                Ok(_) if name == CACHEDIR_TAG => tagged = true,
+                Ok(_) if rustup::marks_pin_directory(&name) => may_hold_pins = true,
+                Ok(_) => {}
+                Err(error) => warn(error),
+            }
+        }
+        if tagged && let Some(found) = identify_tagged_cache(&directory) {
+            dispatch(found);
+            return;
+        }
+        if may_hold_pins {
+            lock(&self.pin_files).extend(rustup::pin_files_in(&directory));
+        }
+        for subdirectory in subdirectories {
+            crawling.spawn(move |crawling| self.crawl(subdirectory, root, crawling, measuring));
+        }
+    }
+
+    /// Where the toolchain pins that apply to projects under `roots` can be:
+    /// next to each project the crawl found and in every directory above, which
+    /// rustup also honours. A pin may appear there after the scan.
+    fn project_pins(
+        &self,
+        roots: &[PathBuf],
+        globals: &[GlobalPath],
+        scope: ScopeFilter,
+    ) -> ProjectPins {
+        if !scope.includes(CacheScope::Project) {
+            return ProjectPins {
+                files: Arc::default(),
+                coverage: PinCoverage::NotChecked,
+            };
+        }
+        let mut files = std::mem::take(&mut *lock(&self.pin_files));
+        drop_downloaded(&mut files, globals);
+        let directories: BTreeSet<&Path> = files
+            .iter()
+            .filter_map(|file| file.parent())
+            .chain(roots.iter().map(PathBuf::as_path))
+            .flat_map(Path::ancestors)
+            .collect();
+        let files: Vec<PathBuf> = directories
+            .into_iter()
+            .flat_map(rustup::pin_files_in)
+            .collect();
+        let covers_defaults = default_roots()
+            .into_iter()
+            .filter_map(|default| default.canonicalize().ok())
+            .all(|default| roots.iter().any(|root| default.starts_with(root)));
+        ProjectPins {
+            files: files.into(),
+            coverage: if covers_defaults {
+                PinCoverage::DefaultRoots
+            } else {
+                PinCoverage::OnlyScannedRoots
+            },
+        }
+    }
+}
+
+/// Remove the files that lie in a store of downloads. Downloaded sources carry
+/// pins too, but nobody builds them in place. Other global caches can hold a
+/// checkout someone works in, such as a temporary workspace.
+fn drop_downloaded(files: &mut Vec<PathBuf>, globals: &[GlobalPath]) {
+    let downloads: Vec<PathBuf> = globals
+        .iter()
+        .filter(|global| global.network_restore)
+        .filter_map(|global| global.path.canonicalize().ok())
+        .collect();
+    files.retain(|file| !downloads.iter().any(|store| file.starts_with(store)));
+}
+
+fn is_real_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
+}
+
+fn global_candidate(global: &GlobalPath) -> RawCandidate {
+    RawCandidate {
+        kind: global.kind.to_owned(),
+        ecosystem: global.ecosystem.to_owned(),
+        scope: CacheScope::Global,
+        path: global.path.clone(),
+        anchor: global
+            .path
+            .parent()
+            .map_or_else(|| global.path.clone(), Path::to_path_buf),
+        network_restore: global.network_restore,
+        cleanable: global.cleanable,
+        minimum_bytes: global.minimum_bytes,
+    }
 }
 
 fn canonical_project_roots(options: &DiscoveryOptions) -> Result<Vec<PathBuf>, Error> {
@@ -298,22 +371,17 @@ fn canonical_project_roots(options: &DiscoveryOptions) -> Result<Vec<PathBuf>, E
     Ok(collapsed)
 }
 
-fn measurement_task_limit() -> usize {
-    rayon::current_num_threads().saturating_mul(2).clamp(2, 32)
-}
-
 fn prioritized_candidate<F>(
     path: &Path,
     roots: &[PathBuf],
     globals: &[GlobalPath],
-    scope: crate::ScopeFilter,
+    scope: ScopeFilter,
     wants_kind: &F,
 ) -> Option<RawCandidate>
 where
     F: Fn(&str) -> bool,
 {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if !is_real_directory(path) {
         return None;
     }
 
@@ -321,21 +389,7 @@ where
         && let Some(global) = globals.iter().find(|global| global.path == path)
         && wants_kind(global.kind)
     {
-        let anchor = global
-            .path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| global.path.clone());
-        return Some(RawCandidate {
-            kind: global.kind.to_owned(),
-            ecosystem: global.ecosystem.to_owned(),
-            scope: CacheScope::Global,
-            path: global.path.clone(),
-            anchor,
-            network_restore: global.network_restore,
-            cleanable: global.cleanable,
-            minimum_bytes: global.minimum_bytes,
-        });
+        return Some(global_candidate(global));
     }
 
     if !scope.includes(CacheScope::Project) {
@@ -385,93 +439,15 @@ fn validate_kinds(kinds: &[String]) -> Result<(), Error> {
     Ok(())
 }
 
-fn scan_project_root<F>(
-    root: &Path,
-    wants_kind: &F,
-    raw: &mut Vec<RawCandidate>,
-    warnings: &mut Vec<String>,
-) where
-    F: Fn(&str) -> bool,
-{
-    let mut walker = WalkDir::new(root).follow_links(false).into_iter();
-    while let Some(item) = walker.next() {
-        let entry = match item {
-            Ok(entry) => entry,
-            Err(error) => {
-                warnings.push(error.to_string());
-                continue;
-            }
-        };
-        if !entry.file_type().is_dir() {
-            continue;
-        }
-        let path = entry.path();
-        if path != root && is_control_directory(path) {
-            walker.skip_current_dir();
-            continue;
-        }
-        if entry.file_type().is_symlink() {
-            walker.skip_current_dir();
-            continue;
-        }
-        if let Some(found) = identify_project_cache(path) {
-            raw.extend(project_candidates(path, found, root, wants_kind));
-            walker.skip_current_dir();
-        }
-    }
-}
-
-fn scan_project_root_progressive<F, W>(
-    root: &Path,
-    wants_kind: &F,
-    on_candidate: &mut impl FnMut(RawCandidate),
-    on_warning: &mut W,
-) where
-    F: Fn(&str) -> bool,
-    W: FnMut(String),
-{
-    let mut walker = WalkDir::new(root).follow_links(false).into_iter();
-    while let Some(item) = walker.next() {
-        let entry = match item {
-            Ok(entry) => entry,
-            Err(error) => {
-                on_warning(error.to_string());
-                continue;
-            }
-        };
-        if !entry.file_type().is_dir() {
-            continue;
-        }
-        let path = entry.path();
-        if path != root && is_control_directory(path) {
-            walker.skip_current_dir();
-            continue;
-        }
-        if entry.file_type().is_symlink() {
-            walker.skip_current_dir();
-            continue;
-        }
-        if let Some(found) = identify_project_cache(path) {
-            for candidate in project_candidates(path, found, root, wants_kind) {
-                on_candidate(candidate);
-            }
-            walker.skip_current_dir();
-        }
-    }
-}
-
 /// The wanted caches a recognized project cache yields: the cache itself and,
 /// for a Cargo target directory, the incremental caches inside it. The walk
 /// never descends into a recognized cache, so nested kinds are found here.
-fn project_candidates<F>(
+fn project_candidates(
     path: &Path,
     found: ProjectKind,
     root: &Path,
-    wants_kind: &F,
-) -> Vec<RawCandidate>
-where
-    F: Fn(&str) -> bool,
-{
+    wants_kind: &dyn Fn(&str) -> bool,
+) -> Vec<RawCandidate> {
     let candidate = |path: PathBuf, found: ProjectKind| RawCandidate {
         kind: found.kind.to_owned(),
         ecosystem: found.ecosystem.to_owned(),
@@ -513,9 +489,6 @@ fn cargo_incremental_directories(target: &Path) -> Vec<PathBuf> {
             .map(|entry| entry.path())
             .collect()
     };
-    let is_real_directory = |path: &Path| {
-        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
-    };
     let mut found = Vec::new();
     for child in real_subdirectories(target) {
         for profile in std::iter::once(child.clone()).chain(real_subdirectories(&child)) {
@@ -544,22 +517,8 @@ fn protection(kind: &str, age_days: Option<u64>, protect_days: u64) -> (bool, Op
 const CARGO_INCREMENTAL_NOTE: &str =
     "the next build recreates it; refused while a Cargo build holds the target's lock";
 
-fn is_control_directory(path: &Path) -> bool {
-    matches!(
-        path.file_name().and_then(|name| name.to_str()),
-        Some(".git" | ".hg" | ".svn")
-    )
-}
-
-fn deduplicate(raw: &mut Vec<RawCandidate>) {
-    let mut seen = HashSet::new();
-    raw.retain(|candidate| {
-        let key = candidate
-            .path
-            .canonicalize()
-            .unwrap_or_else(|_| candidate.path.clone());
-        seen.insert(key)
-    });
+fn is_control_directory(name: &OsStr) -> bool {
+    matches!(name.to_str(), Some(".git" | ".hg" | ".svn"))
 }
 
 fn sort_candidates(candidates: &mut [CacheCandidate]) {
@@ -599,7 +558,9 @@ fn measure_candidate(raw: RawCandidate, protect_days: u64, now: u64) -> Option<C
         protection_note,
         network_restore: raw.network_restore,
         cleanable: raw.cleanable,
+        scan_only_reason: None,
         anchor: raw.anchor,
+        pin_files: Arc::default(),
         identity,
         tree_fingerprint: measurement.fingerprint,
     })
@@ -803,9 +764,31 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use crate::ScopeFilter;
-
     use super::*;
+
+    #[test]
+    fn only_downloaded_sources_lose_their_pins() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let store = |name: &str, network_restore| {
+            let path = root.join(name);
+            fs::create_dir(&path).unwrap();
+            GlobalPath {
+                path,
+                kind: "test",
+                ecosystem: "test",
+                network_restore,
+                cleanable: false,
+                minimum_bytes: 0,
+            }
+        };
+        let globals = [store("downloads", true), store("workspace", false)];
+        let kept = root.join("workspace/app/rust-toolchain.toml");
+        let mut files = vec![root.join("downloads/dep/rust-toolchain.toml"), kept.clone()];
+
+        drop_downloaded(&mut files, &globals);
+        assert_eq!(files, [kept]);
+    }
 
     #[test]
     fn discovers_cargo_target_and_skips_git_metadata() {
@@ -959,39 +942,111 @@ mod tests {
         );
     }
 
+    /// A crawl that finds more caches than there are workers must never wait
+    /// for a measurement that only the waiting worker could run.
     #[test]
-    fn progressive_measurement_pool_is_adaptive_and_bounded() {
-        assert!((2..=32).contains(&measurement_task_limit()));
-    }
-
-    #[test]
-    fn progressive_pipeline_completes_more_candidates_than_its_task_window() {
+    fn a_single_worker_finishes_a_scan_with_many_caches() {
         let temp = tempdir().unwrap();
-        let candidate_count = rayon::current_num_threads().max(1) * 3;
-        for index in 0..candidate_count {
+        for index in 0..8 {
             let project = temp.path().join(format!("project-{index}"));
             fs::create_dir_all(project.join("target")).unwrap();
             fs::write(project.join("Cargo.toml"), "[package]\nname='demo'\n").unwrap();
         }
-        let measured = Mutex::new(0_usize);
+        let root = temp.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            let measured = Mutex::new(0_usize);
+            let report = pool.install(|| {
+                discover_with_progress(&project_options(root), |event| {
+                    if matches!(event, DiscoveryEvent::Measured(_)) {
+                        *measured.lock().unwrap() += 1;
+                    }
+                })
+            });
+            let _ = tx.send((report.unwrap(), measured.into_inner().unwrap()));
+        });
 
-        let report = discover_with_progress(
-            &DiscoveryOptions {
-                roots: vec![temp.path().to_path_buf()],
-                scope: ScopeFilter::Project,
-                kinds: Vec::new(),
-                protect_days: 7,
-            },
-            |event| {
-                if matches!(event, DiscoveryEvent::Measured(_)) {
-                    *measured.lock().unwrap() += 1;
-                }
-            },
+        let (report, measured) = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the scan finishes with one worker");
+        assert_eq!(report.candidates.len(), 8);
+        assert_eq!(measured, 8);
+    }
+
+    fn project_options(root: PathBuf) -> DiscoveryOptions {
+        DiscoveryOptions {
+            roots: vec![root],
+            scope: ScopeFilter::Project,
+            kinds: Vec::new(),
+            protect_days: 7,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_crawl_skips_links_and_never_enters_a_cache() {
+        let temp = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        for project in [
+            temp.path().join("app"),
+            temp.path().join("app/node_modules/dependency"),
+            outside.path().join("linked"),
+        ] {
+            fs::create_dir_all(project.join("node_modules")).unwrap();
+            fs::write(project.join("package.json"), "{}").unwrap();
+        }
+        let tagged = temp.path().join("tagged");
+        fs::create_dir_all(tagged.join("__pycache__")).unwrap();
+        fs::write(
+            tagged.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
         )
         .unwrap();
+        let untagged = temp.path().join("untagged");
+        fs::create_dir_all(untagged.join("__pycache__")).unwrap();
+        fs::write(untagged.join("CACHEDIR.TAG"), "something else\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), temp.path().join("link")).unwrap();
 
-        assert_eq!(report.candidates.len(), candidate_count);
-        assert_eq!(measured.into_inner().unwrap(), candidate_count);
+        let report = discover(&project_options(temp.path().to_path_buf())).unwrap();
+
+        let root = temp.path().canonicalize().unwrap();
+        let mut found: Vec<PathBuf> = report
+            .candidates
+            .iter()
+            .map(|candidate| candidate.path.strip_prefix(&root).unwrap().to_path_buf())
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            ["app/node_modules", "tagged", "untagged/__pycache__"].map(PathBuf::from)
+        );
+        assert_eq!(report.warnings, Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_is_named_in_a_warning_and_the_rest_is_scanned() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempdir().unwrap();
+        let locked = temp.path().join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::create_dir_all(temp.path().join("open/__pycache__")).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable_anyway = fs::read_dir(&locked).is_ok();
+
+        let report = discover(&project_options(temp.path().to_path_buf())).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(report.candidates.len(), 1);
+        // Root reads the directory whatever its mode says.
+        if !readable_anyway {
+            assert_eq!(report.warnings.len(), 1);
+            assert!(report.warnings[0].contains("locked: Permission denied"));
+        }
     }
 
     #[cfg(unix)]
@@ -1360,7 +1415,9 @@ mod tests {
             protection_note: None,
             network_restore: false,
             cleanable: true,
+            scan_only_reason: None,
             anchor: temp.path().to_path_buf(),
+            pin_files: Arc::default(),
             identity: identity(&metadata),
             tree_fingerprint: measurement.fingerprint,
         };

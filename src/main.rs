@@ -822,7 +822,10 @@ const MAX_TEXT_WARNINGS: usize = 20;
 /// What routine cleaning does differently for this cache, if anything.
 fn scan_text_note(candidate: &CacheCandidate) -> String {
     if !candidate.cleanable {
-        return " [scan-only]".to_owned();
+        return candidate.scan_only_reason.as_ref().map_or_else(
+            || " [scan-only]".to_owned(),
+            |reason| format!(" [scan-only: {reason}]"),
+        );
     }
     match (&candidate.protection_note, candidate.protected) {
         (_, true) => " [protected]".to_owned(),
@@ -1066,7 +1069,7 @@ fn render_clean(report: &CleanReport, format: OutputFormat, fields: &[String]) -
     }
 }
 
-const CANDIDATE_FIELDS: [&str; 13] = [
+const CANDIDATE_FIELDS: [&str; 14] = [
     "kind",
     "ecosystem",
     "scope",
@@ -1080,6 +1083,7 @@ const CANDIDATE_FIELDS: [&str; 13] = [
     "protection_note",
     "network_restore",
     "cleanable",
+    "scan_only_reason",
 ];
 
 const CATALOG_FIELDS: [&str; 6] = [

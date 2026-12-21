@@ -195,7 +195,7 @@ release covers:
 
 | ecosystem | project caches | shared caches |
 | --- | --- | --- |
-| Rust | Cargo `target/`, and the incremental compilation cache inside it | Cargo registry and git checkouts, and each installed rustup toolchain that is not the default, an override or `RUSTUP_TOOLCHAIN` (removed with `rustup toolchain uninstall`) |
+| Rust | Cargo `target/`, and the incremental compilation cache inside it | Cargo registry and git checkouts, and each installed rustup toolchain that is not the default, an override or `RUSTUP_TOOLCHAIN` (removed with `rustup toolchain uninstall`; scan-only while a scanned project pins it) |
 | Python | virtualenvs, bytecode, pytest, mypy, Ruff, tox, nox | pip, uv, and pre-commit/prek |
 | JavaScript | `node_modules` | npm, pnpm, Bun, Deno, and Playwright |
 | Go | — | compiler and module caches |
@@ -219,6 +219,16 @@ selected and pruned, and unused tagged images can be removed from the CLI;
 every removal gets a fresh preview and explicit confirmation. The bounded adapter contract and native cleanup opportunities for
 other package managers are documented in
 [docs/native-cleanup.md](docs/native-cleanup.md).
+
+A Rust toolchain that a project pins in `rust-toolchain.toml` or
+`rust-toolchain` is listed as scan-only, and `scan_only_reason` names the file.
+Pins are read from the scanned roots and the directories above them, and again
+right before a removal. While one of them cannot be read, no toolchain is
+offered for removal. A scan that does not cover the default project roots,
+such as `--scope global`, warns that a project elsewhere may still use a listed
+toolchain.
+
+A `CACHEDIR.TAG` never makes a scan-only store or a rustup home cleanable.
 
 The Maven local repository is scan-only because it may contain unpublished
 locally installed artifacts. The shared renv cache is scan-only because project

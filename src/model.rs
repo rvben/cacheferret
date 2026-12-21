@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -84,8 +85,15 @@ pub struct CacheCandidate {
     pub protection_note: Option<String>,
     pub network_restore: bool,
     pub cleanable: bool,
+    /// Why this entry is scan-only although its kind can be cleaned, such as a
+    /// toolchain that a project pins.
+    pub scan_only_reason: Option<String>,
     #[serde(skip)]
     pub(crate) anchor: PathBuf,
+    /// Toolchain pin files known when the entry was scanned. They are read
+    /// again before a toolchain is removed.
+    #[serde(skip)]
+    pub(crate) pin_files: Arc<[PathBuf]>,
     #[serde(skip)]
     pub(crate) identity: FileIdentity,
     #[serde(skip)]
@@ -533,7 +541,9 @@ mod tests {
             protection_note: None,
             network_restore: false,
             cleanable,
+            scan_only_reason: None,
             anchor: PathBuf::from("/"),
+            pin_files: Arc::default(),
             identity: FileIdentity {
                 #[cfg(unix)]
                 device: 0,

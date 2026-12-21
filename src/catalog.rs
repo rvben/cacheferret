@@ -454,10 +454,54 @@ pub fn default_roots() -> Vec<PathBuf> {
 }
 
 pub(crate) fn identify_project_cache(path: &Path) -> Option<ProjectKind> {
+    identify_named_cache(path).or_else(|| identify_tagged_cache(path))
+}
+
+/// Recognize a directory by its own tag, whatever it is called.
+pub(crate) fn identify_tagged_cache(path: &Path) -> Option<ProjectKind> {
+    is_tagged_cache(path).then(|| project("cachedir-tag", "other", false))
+}
+
+/// Whether a tag makes `path` a cache. Scan-only stores and rustup's toolchains
+/// can carry a tag too, but their own kinds decide what may be removed.
+pub(crate) fn is_tagged_cache(path: &Path) -> bool {
+    valid_cachedir_tag(path) && !touches_protected_data(path)
+}
+
+/// Whether removing `path` would reach into a scan-only store or a
+/// rustup home.
+pub(crate) fn touches_protected_data(path: &Path) -> bool {
+    let Ok(path) = path.canonicalize() else {
+        return true;
+    };
+    let home = home_dir();
+    let cache = cache_dir();
+    let resolved = |location: PathBuf| location.canonicalize().ok();
+    let in_or_around_store = scan_only_stores(home.as_deref(), cache.as_deref())
+        .into_iter()
+        .filter_map(|store| resolved(store.path))
+        .any(|store| path.starts_with(&store) || store.starts_with(&path));
+    let around_home = configured_directory("RUSTUP_HOME")
+        .into_iter()
+        .chain(home.map(|home| home.join(".rustup")))
+        .filter_map(resolved)
+        .any(|home| home.starts_with(&path));
+    in_or_around_store || around_home || is_in_rustup_home(&path)
+}
+
+/// Whether `path` is or lies inside a rustup home, wherever that is.
+fn is_in_rustup_home(path: &Path) -> bool {
+    path.ancestors().any(|ancestor| {
+        ancestor.join("settings.toml").is_file() && ancestor.join("toolchains").is_dir()
+    })
+}
+
+/// Recognize a directory by its name and the project files that go with it.
+pub(crate) fn identify_named_cache(path: &Path) -> Option<ProjectKind> {
     let name = path.file_name()?.to_str()?;
     let parent = path.parent()?;
 
-    let identified = match name {
+    match name {
         "target" if parent.join("Cargo.toml").is_file() => {
             Some(project("cargo-target", "rust", false))
         }
@@ -538,9 +582,7 @@ pub(crate) fn identify_project_cache(path: &Path) -> Option<ProjectKind> {
             Some(project("renv-library", "r", true))
         }
         _ => None,
-    };
-
-    identified.or_else(|| valid_cachedir_tag(path).then(|| project("cachedir-tag", "other", false)))
+    }
 }
 
 fn project(kind: &'static str, ecosystem: &'static str, network_restore: bool) -> ProjectKind {
@@ -599,22 +641,64 @@ fn has_dotnet_project(parent: &Path) -> bool {
         .any(|extension| has_extension(parent, extension))
 }
 
+/// File that marks its directory as a cache: <https://bford.info/cachedir/>.
+pub(crate) const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
+
 pub(crate) fn valid_cachedir_tag(path: &Path) -> bool {
     const SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
-    fs::read_to_string(path.join("CACHEDIR.TAG"))
-        .is_ok_and(|contents| contents.lines().next() == Some(SIGNATURE))
+    read_regular_file(&path.join(CACHEDIR_TAG))
+        .is_some_and(|contents| contents.lines().next() == Some(SIGNATURE))
+}
+
+/// The text of a regular file. Opening a pipe would wait for a writer.
+fn read_regular_file(path: &Path) -> Option<String> {
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file())
+        .then(|| fs::read_to_string(path).ok())?
+}
+
+/// The directory an environment variable names. The tools that read these
+/// variables resolve a relative one from the working directory.
+fn configured_directory(variable: &str) -> Option<PathBuf> {
+    std::path::absolute(env::var_os(variable)?).ok()
+}
+
+fn cache_dir() -> Option<PathBuf> {
+    env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|home| home.join(".cache")))
+}
+
+/// Shared stores that may hold what cannot be downloaded again.
+fn scan_only_stores(home: Option<&Path>, cache: Option<&Path>) -> Vec<GlobalPath> {
+    let mut stores = Vec::new();
+    if let Some(home) = home {
+        stores.push(global_blocked(
+            home.join(".m2/repository"),
+            "maven-repository",
+            "jvm",
+            true,
+        ));
+    }
+    if let Some(cache) = cache {
+        stores.push(global_blocked(
+            cache.join("R/renv"),
+            "renv-cache",
+            "r",
+            true,
+        ));
+    }
+    stores
 }
 
 pub(crate) fn global_paths() -> Vec<GlobalPath> {
     let home = home_dir();
-    let cache = env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|home| home.join(".cache")));
+    let cache = cache_dir();
     let data = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| home.as_ref().map(|home| home.join(".local/share")));
 
-    let mut paths = Vec::new();
+    let mut paths = scan_only_stores(home.as_deref(), cache.as_deref());
     if let Some(home) = &home {
         paths.extend([
             global(
@@ -637,7 +721,6 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
                 "jvm",
                 true,
             ),
-            global_blocked(home.join(".m2/repository"), "maven-repository", "jvm", true),
             global(
                 home.join(".nuget/packages"),
                 "nuget-packages",
@@ -721,7 +804,6 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
             global(cache.join("ccache"), "ccache", "cpp", false),
             global(cache.join("zig"), "zig-global-cache", "zig", true),
             global(cache.join("composer"), "composer-cache", "php", true),
-            global_blocked(cache.join("R/renv"), "renv-cache", "r", true),
         ]);
     }
     if let Some(data) = &data {
@@ -810,6 +892,22 @@ fn global_blocked(
     }
 }
 
+/// Visible directories in `parent`, sorted, without following links.
+fn real_subdirectories(parent: &Path) -> Vec<PathBuf> {
+    let mut children: Vec<PathBuf> = fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            !entry.file_name().to_string_lossy().starts_with('.')
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        })
+        .map(|entry| entry.path())
+        .collect();
+    children.sort();
+    children
+}
+
 fn add_ruby_gem_caches(home: &Path, paths: &mut Vec<GlobalPath>) {
     let ruby_root = home.join(".gem/ruby");
     if let Ok(versions) = fs::read_dir(ruby_root) {
@@ -833,20 +931,8 @@ const DEVICE_SUPPORT_FOLDERS: [&str; 4] = [
 fn add_xcode_device_support(home: &Path, paths: &mut Vec<GlobalPath>) {
     let xcode = home.join("Library/Developer/Xcode");
     for folder in DEVICE_SUPPORT_FOLDERS {
-        let Ok(entries) = fs::read_dir(xcode.join(folder)) else {
-            continue;
-        };
-        let mut children: Vec<PathBuf> = entries
-            .flatten()
-            .filter(|entry| {
-                !entry.file_name().to_string_lossy().starts_with('.')
-                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
-            })
-            .map(|entry| entry.path())
-            .collect();
-        children.sort();
         paths.extend(
-            children
+            real_subdirectories(&xcode.join(folder))
                 .into_iter()
                 .map(|path| global(path, "xcode-device-support", "xcode", false)),
         );
@@ -911,6 +997,26 @@ mod tests {
                 "{kind} requires a download to restore"
             );
         }
+    }
+
+    #[test]
+    fn a_pipe_in_place_of_a_file_does_not_stall_a_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().to_path_buf();
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            std::ffi::CString::new(directory.join(CACHEDIR_TAG).as_os_str().as_bytes()).unwrap()
+        };
+        // SAFETY: `path` is a valid NUL-terminated string for the whole call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(valid_cachedir_tag(&directory));
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(20)),
+            Ok(false)
+        );
     }
 
     #[test]

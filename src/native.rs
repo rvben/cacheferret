@@ -8,14 +8,13 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use rayon::prelude::*;
 
 use crate::model::{FileIdentity, TreeFingerprint};
 use crate::process::{self, RunError};
 use crate::scanner::{identity, measure_tree};
-use crate::{CacheCandidate, CacheScope, DiscoveredCache, DiscoveryEvent, rustup, simulator};
+use crate::{CacheCandidate, CacheScope, DiscoveredCache, rustup, simulator};
 
 /// How the last-use time of a measured tree is derived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,8 +47,13 @@ pub(crate) struct Planned {
     pub path: PathBuf,
     pub label: Option<String>,
     pub network_restore: bool,
-    /// False when the owning tool says the entry cannot be removed.
+    /// False when the entry is in use or the owning tool says it cannot be
+    /// removed.
     pub cleanable: bool,
+    /// Why this particular entry is scan-only, when that is known.
+    pub scan_only_because: Option<String>,
+    /// Project files to read again before the entry is removed.
+    pub pin_files: Arc<[PathBuf]>,
     /// Set when the entry is safe to clean whatever its age says, with the
     /// reason shown to the user.
     pub unprotected_because: Option<String>,
@@ -134,18 +138,15 @@ pub(crate) fn handles(kind: &str) -> bool {
     )
 }
 
-/// Ask each wanted native tool what it manages. Tools that are not installed
-/// contribute nothing; tools that fail contribute a warning.
-pub(crate) fn plan(wants: &dyn Fn(&str) -> bool) -> (Vec<Planned>, Vec<String>) {
+/// The simulator entries simctl manages. A tool that is not installed
+/// contributes nothing; one that fails contributes a warning.
+pub(crate) fn plan_simulators(wants: &dyn Fn(&str) -> bool) -> (Vec<Planned>, Vec<String>) {
     let mut planned = Vec::new();
     let mut warnings = Vec::new();
     let mut take = |(items, notes): (Vec<Planned>, Vec<String>)| {
         planned.extend(items);
         warnings.extend(notes);
     };
-    if wants(rustup::KIND) {
-        take(rustup::plan());
-    }
     if wants(simulator::DEVICE_KIND) {
         take(simulator::plan_devices());
     }
@@ -163,50 +164,6 @@ pub(crate) fn discovered(planned: &Planned) -> DiscoveredCache {
         path: planned.path.clone(),
         cleanable: planned.cleanable,
     }
-}
-
-/// Discover and measure every wanted native entry.
-pub(crate) fn discover(
-    wants: &dyn Fn(&str) -> bool,
-    protect_days: u64,
-    now: u64,
-) -> (Vec<CacheCandidate>, Vec<String>) {
-    let (planned, warnings) = plan(wants);
-    let candidates = planned
-        .into_par_iter()
-        .filter_map(|planned| measure(planned, protect_days, now))
-        .collect();
-    (candidates, warnings)
-}
-
-/// Discover and measure while reporting each entry as it is recognized and
-/// again when it has been measured.
-pub(crate) fn discover_with_progress(
-    wants: &dyn Fn(&str) -> bool,
-    protect_days: u64,
-    now: u64,
-    progress: &(dyn Fn(DiscoveryEvent) + Sync),
-) -> (Vec<CacheCandidate>, Vec<String>) {
-    let (planned, warnings) = plan(wants);
-    for warning in &warnings {
-        progress(DiscoveryEvent::Warning(warning.clone()));
-    }
-    for item in &planned {
-        progress(DiscoveryEvent::Discovered(discovered(item)));
-    }
-    let candidates = planned
-        .into_par_iter()
-        .filter_map(|item| {
-            let path = item.path.clone();
-            let measured = measure(item, protect_days, now);
-            match &measured {
-                Some(candidate) => progress(DiscoveryEvent::Measured(Box::new(candidate.clone()))),
-                None => progress(DiscoveryEvent::Skipped { path }),
-            }
-            measured
-        })
-        .collect();
-    (candidates, warnings)
 }
 
 /// Turn a planned entry into a candidate, or `None` when it is gone, is not a
@@ -275,6 +232,8 @@ pub(crate) fn measure(planned: Planned, protect_days: u64, now: u64) -> Option<C
         protection_note: planned.unprotected_because,
         network_restore: planned.network_restore,
         cleanable: planned.cleanable,
+        scan_only_reason: planned.scan_only_because,
+        pin_files: planned.pin_files,
         identity,
         tree_fingerprint: fingerprint,
     })
@@ -419,6 +378,8 @@ mod tests {
             label: None,
             network_restore: true,
             cleanable: true,
+            scan_only_because: None,
+            pin_files: Arc::default(),
             unprotected_because: None,
             sizing: Sizing::Tree {
                 age: AgeSignal::FileUse,
@@ -485,6 +446,8 @@ mod tests {
             label: Some("iOS 26.5 (23F77)".to_owned()),
             network_restore: true,
             cleanable,
+            scan_only_because: None,
+            pin_files: Arc::default(),
             unprotected_because: None,
             sizing: Sizing::Reported {
                 bytes: 8_000_000_000,

@@ -663,6 +663,12 @@ impl App {
             return;
         };
         let candidate = &self.candidates[index];
+        if let Some(reason) = &candidate.scan_only_reason
+            && !self.selected.contains(&candidate.path)
+        {
+            self.toast = Some((format!("Kept: {reason}"), Instant::now()));
+            return;
+        }
         if !self.selected.remove(&candidate.path) {
             self.selected.insert(candidate.path.clone());
             if !candidate.cleanable {
@@ -1141,7 +1147,10 @@ impl App {
                 let candidate = self.candidates[index].clone();
                 if !candidate.cleanable {
                     self.toast = Some((
-                        "Select this scan-only cache with Space to override".to_owned(),
+                        candidate.scan_only_reason.as_ref().map_or_else(
+                            || "Select this scan-only cache with Space to override".to_owned(),
+                            |reason| format!("Kept: {reason}"),
+                        ),
                         Instant::now(),
                     ));
                     return;
@@ -2310,7 +2319,11 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled("Refreshing measurement", Style::default().fg(palette.muted))
     } else if !candidate.cleanable && !selected {
         Span::styled(
-            format!("Space override{separator}scan-only"),
+            if candidate.scan_only_reason.is_some() {
+                "Kept while in use".to_owned()
+            } else {
+                format!("Space override{separator}scan-only")
+            },
             Style::default().fg(palette.muted),
         )
     } else {
@@ -2337,6 +2350,9 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App) {
     ))];
     if area.height >= 10 {
         lines.push(Line::from(""));
+    }
+    if let Some(reason) = &candidate.scan_only_reason {
+        lines.push(labeled("Kept", reason.clone(), palette));
     }
     lines.extend([
         labeled(
@@ -4530,6 +4546,23 @@ mod tests {
         app.warnings.clear();
         press(&mut app, KeyCode::Char('w'));
         assert!(render_text(&mut app, 80, 24).contains("no warnings"));
+    }
+
+    #[test]
+    fn an_entry_in_use_names_the_reason_and_cannot_be_selected() {
+        let (_temp, target, mut app) = project_app();
+        app.candidates[0].cleanable = false;
+        app.candidates[0].scan_only_reason = Some("pinned by /p/rust-toolchain.toml".to_owned());
+
+        let output = render_text(&mut app, 140, 40);
+        assert!(output.contains("pinned by"), "{output}");
+        assert!(output.contains("Kept while in use"), "{output}");
+        for key in [' ', 'a', 'd'] {
+            press(&mut app, KeyCode::Char(key));
+            assert!(app.selected.is_empty(), "{key:?} selected it");
+            assert_eq!(app.phase, Phase::Ready);
+        }
+        assert!(target.exists());
     }
 
     #[test]

@@ -216,7 +216,10 @@ In scope:
   unused rustup toolchains (`rustup toolchain uninstall`), shut-down Xcode
   simulator devices (`xcrun simctl delete`), and deletable Xcode simulator
   runtimes (`xcrun simctl runtime delete`). Each is re-inspected immediately
-  before removal and refused when it is in use.
+  before removal and refused when it is in use. A toolchain that a scanned
+  project pins stays listed as scan-only with the pin file as the reason, and it
+  has no manual override. A pin file that cannot be read protects every
+  toolchain.
 - One size split everywhere (TUI header, text, and JSON): cleanable now,
   protected as recent, and scan-only, adding up to the total.
 - Every scan warning readable where it is counted: `w` in the TUI, the text

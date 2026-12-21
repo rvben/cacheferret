@@ -979,6 +979,9 @@ case "$1 $2" in
     if [ -f "$CACHEFERRET_TEST_HOME/settings-later.toml" ] && [ "$(/usr/bin/grep -c '^show home$' "$CACHEFERRET_TEST_LOG")" -ge 2 ]; then
       /bin/mv "$CACHEFERRET_TEST_HOME/settings-later.toml" "$CACHEFERRET_TEST_HOME/settings.toml"
     fi
+    if [ -f "$HOME/pin-later.toml" ] && [ "$(/usr/bin/grep -c '^show home$' "$CACHEFERRET_TEST_LOG")" -ge 2 ]; then
+      /bin/mv "$HOME/pin-later.toml" "$HOME/Projects/app/rust-toolchain.toml"
+    fi
     printf '%s\n' "$CACHEFERRET_TEST_HOME" ;;
   "toolchain uninstall") {uninstall} ;;
   *) echo "unexpected rustup invocation: $*" >&2; exit 42 ;;
@@ -1007,6 +1010,7 @@ esac
     fn run(&self, args: &[&str]) -> Output {
         let out = Command::new(BIN)
             .args(args)
+            .env("HOME", self.temp.path())
             .env("PATH", self.temp.path())
             .env_remove("RUSTUP_TOOLCHAIN")
             .env("CACHEFERRET_TEST_HOME", &self.home)
@@ -1864,6 +1868,338 @@ fn a_booted_device_without_a_data_path_still_blocks_its_runtime() {
         .find(|item| item["label"].as_str().unwrap().starts_with("iOS"))
         .unwrap();
     assert_eq!(ios["cleanable"], false, "{scan}");
+}
+
+#[cfg(unix)]
+impl RustupFixture {
+    /// Create a project that pins `channel`, and return the pin file.
+    fn pin(&self, project: &str, channel: &str) -> std::path::PathBuf {
+        let project = self.temp.path().canonicalize().unwrap().join(project);
+        fs::create_dir_all(&project).unwrap();
+        let file = project.join("rust-toolchain.toml");
+        fs::write(&file, format!("[toolchain]\nchannel = \"{channel}\"\n")).unwrap();
+        file
+    }
+
+    fn clean_toolchains(&self) -> Output {
+        self.run(&[
+            "clean",
+            "--scope",
+            "all",
+            "--kind",
+            "rust-toolchain",
+            "--include-recent",
+            "--yes",
+        ])
+    }
+
+    fn scan(&self, args: &[&str]) -> serde_json::Value {
+        let args = [&["scan", "--kind", "rust-toolchain"], args].concat();
+        let out = self.run(&args);
+        assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+        serde_json::from_str(&out.stdout).unwrap()
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_toolchain_pinned_by_a_scanned_project_is_kept() {
+    let fixture = RustupFixture::new(None);
+    let pin = fixture.pin("Projects/app", "1.70.0");
+
+    let scan = fixture.scan(&["--scope", "all"]);
+    assert_eq!(scan["warnings"], serde_json::json!([]), "{scan}");
+    for item in scan["items"].as_array().unwrap() {
+        let pinned = item["path"].as_str().unwrap().ends_with(RustupFixture::OLD);
+        assert_eq!(item["cleanable"], !pinned, "{item}");
+        let reason = if pinned {
+            serde_json::json!(format!("pinned by {}", pin.display()))
+        } else {
+            serde_json::Value::Null
+        };
+        assert_eq!(item["scan_only_reason"], reason);
+    }
+    assert_eq!(scan["total"], 2);
+    assert_eq!(scan["scan_only_bytes"], 256);
+    assert_eq!(scan["protected_bytes"], 256);
+    assert_eq!(scan["cleanable_bytes"], 0);
+
+    let out = fixture.clean_toolchains();
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(fixture.toolchain(RustupFixture::OLD).exists());
+    assert!(!fixture.toolchain(RustupFixture::NIGHTLY).exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn a_toolchain_pinned_after_the_scan_is_not_removed() {
+    let fixture = RustupFixture::new(None);
+    fixture.pin("Projects/app", "stable");
+    // The fake rustup moves this into place when removal asks for its home.
+    fs::write(
+        fixture.temp.path().join("pin-later.toml"),
+        "[toolchain]\nchannel = \"1.70.0\"\n",
+    )
+    .unwrap();
+
+    let out = fixture.clean_toolchains();
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    let report: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(report["selected"], 2, "{report}");
+    assert!(
+        report["skipped_paths"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("toolchain is pinned by"),
+        "{report}"
+    );
+    assert!(fixture.toolchain(RustupFixture::OLD).exists());
+    assert!(!fixture.toolchain(RustupFixture::NIGHTLY).exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn no_toolchain_is_removed_when_a_pin_became_unreadable_after_the_scan() {
+    let fixture = RustupFixture::new(None);
+    fixture.pin("Projects/app", "stable");
+    let later = fixture.temp.path().join("pin-later.toml");
+    fs::write(&later, "[toolchain]\nchannel = \"1.70.0\"\n").unwrap();
+    fs::set_permissions(&later, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&later).is_ok() {
+        return; // Root reads the file whatever its mode says.
+    }
+
+    let out = fixture.clean_toolchains();
+    assert_eq!(out.code, 5, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr
+            .contains("all 2 selected targets were refused during final validation"),
+        "{}",
+        out.stderr
+    );
+    assert!(fixture.toolchain(RustupFixture::OLD).exists());
+    assert!(fixture.toolchain(RustupFixture::NIGHTLY).exists());
+}
+
+const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
+
+#[test]
+#[cfg(unix)]
+fn a_cache_tag_does_not_make_a_toolchain_a_project_cache() {
+    let fixture = RustupFixture::new(None);
+    fixture.pin("Projects/app", "1.70.0");
+    for tagged in [
+        fixture.home.clone(),
+        fixture.toolchain(RustupFixture::OLD),
+        fixture.toolchain(RustupFixture::DEFAULT),
+    ] {
+        fs::write(tagged.join("CACHEDIR.TAG"), TAG).unwrap();
+    }
+    let control = fixture.temp.path().join("Projects/tagged");
+    fs::create_dir_all(&control).unwrap();
+    fs::write(control.join("CACHEDIR.TAG"), TAG).unwrap();
+
+    let root = fixture.temp.path().to_str().unwrap();
+    let out = fixture.run(&["scan", "--scope", "project", "--root", root]);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    let scan: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(scan["total"], 1, "{scan}");
+    assert!(
+        scan["items"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("Projects/tagged")
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn a_text_scan_shows_the_toolchain_caveat_before_many_unreadable_directories() {
+    let fixture = RustupFixture::new(None);
+    let locked: Vec<_> = (0..25)
+        .map(|n| fixture.temp.path().join(format!("work/locked{n}")))
+        .collect();
+    for directory in &locked {
+        fs::create_dir_all(directory).unwrap();
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let root = fixture.temp.path().join("work");
+    let out = fixture.run(&["--output", "text", "scan", "--root", root.to_str().unwrap()]);
+    for directory in &locked {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(
+        out.stdout.contains("only checked under the scanned roots"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn a_toolchain_scan_says_when_project_pins_were_not_checked() {
+    let fixture = RustupFixture::new(None);
+    fixture.pin("Projects/app", "1.70.0");
+    let elsewhere = fixture.pin("elsewhere/app", RustupFixture::NIGHTLY);
+    let elsewhere = elsewhere.parent().unwrap().to_str().unwrap();
+    let warning = |scan: &serde_json::Value| scan["warnings"][0].as_str().unwrap().to_owned();
+
+    let global = fixture.scan(&["--scope", "global"]);
+    assert!(warning(&global).contains("were not checked"), "{global}");
+
+    let partial = fixture.scan(&["--scope", "all", "--root", elsewhere]);
+    assert!(
+        warning(&partial).contains("only checked under the scanned roots"),
+        "{partial}"
+    );
+
+    // Nothing is offered as unused, so there is nothing to warn about.
+    let default_root = fixture.temp.path().join("Projects");
+    let complete = fixture.scan(&[
+        "--scope",
+        "all",
+        "--root",
+        elsewhere,
+        "--root",
+        default_root.to_str().unwrap(),
+    ]);
+    assert_eq!(complete["warnings"], serde_json::json!([]), "{complete}");
+    assert_eq!(complete["scan_only_bytes"], 512);
+}
+
+#[test]
+#[cfg(unix)]
+fn pins_above_a_root_count_and_pins_in_downloaded_sources_do_not() {
+    let fixture = RustupFixture::new(None);
+    fixture.pin("Projects", "1.70.0");
+    fixture.pin(
+        ".cargo/git/checkouts/dependency/abc",
+        RustupFixture::NIGHTLY,
+    );
+    let root = fixture.temp.path().join("Projects/workspace/member");
+    fs::create_dir_all(&root).unwrap();
+
+    let above = fixture.scan(&["--scope", "all", "--root", root.to_str().unwrap()]);
+    let home = fixture.scan(&[
+        "--scope",
+        "all",
+        "--root",
+        fixture.temp.path().to_str().unwrap(),
+    ]);
+    for scan in [above, home] {
+        assert_eq!(scan["total"], 2);
+        assert_eq!(scan["scan_only_bytes"], 256, "{scan}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_text_scan_shows_the_split_and_every_reason() {
+    let fixture = RustupFixture::new(None);
+    let pin = fixture.pin("Projects/app", "1.70.0");
+    let locked = fixture.temp.path().join("Projects/locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable_anyway = fs::read_dir(&locked).is_ok();
+    let args = ["--output", "text", "scan", "--kind", "rust-toolchain"];
+    let out = fixture.run(&args);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(
+        out.stdout
+            .contains("0 B cleanable now, 256 B protected as recent, 256 B scan-only"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout
+            .contains(&format!("[scan-only: pinned by {}]", pin.display())),
+        "{}",
+        out.stdout
+    );
+    if !readable_anyway {
+        assert!(out.stdout.contains("1 warning:\n  "), "{}", out.stdout);
+        assert!(
+            out.stdout.contains("locked: Permission denied"),
+            "{}",
+            out.stdout
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_pin_added_above_a_project_after_the_scan_keeps_its_toolchain() {
+    let fixture = RustupFixture::new(None);
+    // The fake rustup adds the pin to `app`, which has no manifest of its own.
+    let member = fixture.temp.path().join("Projects/app/crates/member");
+    fs::create_dir_all(&member).unwrap();
+    fs::write(member.join("Cargo.toml"), "[package]\nname='member'\n").unwrap();
+    fs::write(
+        fixture.temp.path().join("pin-later.toml"),
+        "[toolchain]\nchannel = \"1.70.0\"\n",
+    )
+    .unwrap();
+
+    let out = fixture.clean_toolchains();
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(fixture.toolchain(RustupFixture::OLD).exists());
+    assert!(!fixture.toolchain(RustupFixture::NIGHTLY).exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn a_project_that_gains_its_first_pin_after_the_scan_keeps_its_toolchain() {
+    let fixture = RustupFixture::new(None);
+    let project = fixture.temp.path().join("Projects/app");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("Cargo.toml"), "[package]\nname='app'\n").unwrap();
+    fs::write(
+        fixture.temp.path().join("pin-later.toml"),
+        "[toolchain]\nchannel = \"1.70.0\"\n",
+    )
+    .unwrap();
+
+    let out = fixture.clean_toolchains();
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert!(fixture.toolchain(RustupFixture::OLD).exists());
+    assert!(!fixture.toolchain(RustupFixture::NIGHTLY).exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn a_pin_is_found_in_a_directory_that_cannot_be_listed() {
+    let fixture = RustupFixture::new(None);
+    let pin = fixture.pin("Projects/app", "1.70.0");
+    let project = pin.parent().unwrap();
+    fs::set_permissions(project, fs::Permissions::from_mode(0o300)).unwrap();
+    let scan = fixture.scan(&["--scope", "all"]);
+    fs::set_permissions(project, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_only_old_is_pinned(&scan);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_pin_with_another_spelling_counts_where_the_filesystem_ignores_case() {
+    let fixture = RustupFixture::new(None);
+    let pin = fixture.pin("Projects/app", "1.70.0");
+    fs::rename(&pin, pin.with_file_name("RUST-TOOLCHAIN.TOML")).unwrap();
+    if !pin.exists() {
+        return; // Here rustup does not find the file either.
+    }
+    assert_only_old_is_pinned(&fixture.scan(&["--scope", "all"]));
+}
+
+#[cfg(unix)]
+fn assert_only_old_is_pinned(scan: &serde_json::Value) {
+    let items = scan["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{scan}");
+    for item in items {
+        let old = item["path"].as_str().unwrap().ends_with(RustupFixture::OLD);
+        assert_eq!(item["cleanable"], !old, "{scan}");
+    }
 }
 
 #[test]

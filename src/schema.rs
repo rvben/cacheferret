@@ -370,5 +370,6 @@ fn candidate_fields() -> Vec<Value> {
         json!({"name": "protection_note", "type": "string", "nullable": true, "description": "Why the entry is unprotected although its age alone would protect it, such as an incremental compilation cache or a simulator runtime superseded by a newer one."}),
         json!({"name": "network_restore", "type": "boolean"}),
         json!({"name": "cleanable", "type": "boolean"}),
+        json!({"name": "scan_only_reason", "type": "string", "nullable": true, "description": "Why this entry is scan-only although its kind can be cleaned, such as the project file that pins a Rust toolchain."}),
     ]
 }

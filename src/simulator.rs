@@ -216,6 +216,8 @@ fn device_plan(device: &Device) -> Option<Planned> {
         )),
         network_restore: false,
         cleanable: device.state == SHUTDOWN,
+        scan_only_because: None,
+        pin_files: Default::default(),
         unprotected_because: None,
         sizing: Sizing::Tree {
             age: AgeSignal::DeviceData,
@@ -242,6 +244,8 @@ fn runtime_plan(runtime: &Runtime, runtimes: &[Runtime], devices: Option<&[Devic
         network_restore: true,
         cleanable: runtime.deletable
             && devices.is_some_and(|devices| device_using(runtime, devices).is_none()),
+        scan_only_because: None,
+        pin_files: Default::default(),
         unprotected_because: devices
             .and_then(|devices| superseded(runtime, runtimes, devices, native::has_installed_apps)),
         sizing: Sizing::Reported {
