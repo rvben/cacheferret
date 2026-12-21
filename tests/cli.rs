@@ -2435,6 +2435,98 @@ fn unstaged_changes_saved_by_prek_are_not_a_cache() {
 
 #[test]
 #[cfg(unix)]
+fn tool_downloads_are_listed_without_what_cannot_be_rebuilt() {
+    let home = tempfile::tempdir().unwrap();
+    let mut caches = vec![
+        (".cache/prek/cache", "pre-commit-cache"),
+        (".cache/prek/hooks", "pre-commit-cache"),
+        (".cache/prek/repos", "pre-commit-cache"),
+        (".cache/prek/tools", "pre-commit-cache"),
+        (".cache/pre-commit", "pre-commit-cache"),
+        (".cache/puppeteer", "puppeteer-cache"),
+        (".yarn/berry/cache", "yarn-cache"),
+        (".cache/Cypress", "cypress-cache"),
+        (".cache/electron", "electron-cache"),
+        (".cache/goimports", "goimports-cache"),
+        (".cache/golangci-lint", "golangci-lint-cache"),
+        (".cache/node-gyp", "node-gyp-cache"),
+        (".cache/pypoetry/artifacts", "poetry-cache"),
+        (".cache/pypoetry/cache", "poetry-cache"),
+        (".cache/sccache", "sccache"),
+        (".cache/wasmtime", "wasmtime-cache"),
+        (".cache/yarn", "yarn-cache"),
+    ];
+    if cfg!(target_os = "macos") {
+        caches.extend([
+            ("Library/Caches/BytecodeAlliance.wasmtime", "wasmtime-cache"),
+            ("Library/Caches/CocoaPods", "cocoapods-cache"),
+            ("Library/Caches/Cypress", "cypress-cache"),
+            ("Library/Caches/Mozilla.sccache", "sccache"),
+            ("Library/Caches/Yarn", "yarn-cache"),
+            ("Library/Caches/electron", "electron-cache"),
+            ("Library/Caches/goimports", "goimports-cache"),
+            ("Library/Caches/golangci-lint", "golangci-lint-cache"),
+            ("Library/Caches/node-gyp", "node-gyp-cache"),
+            ("Library/Caches/pypoetry/artifacts", "poetry-cache"),
+            ("Library/Caches/pypoetry/cache", "poetry-cache"),
+        ]);
+    }
+    for (path, _) in &caches {
+        write_all(home.path(), &[&format!("{path}/data")]);
+    }
+    write_all(
+        home.path(),
+        &[
+            // Unstaged changes that prek set aside.
+            ".cache/prek/patches/1-2.patch",
+            ".cache/pypoetry/virtualenvs/app/bin/python",
+            "Library/Caches/pypoetry/virtualenvs/app/bin/python",
+            ".yarn/berry/index/settings",
+        ],
+    );
+
+    assert_eq!(listed_caches(home.path(), "global"), expected(&caches));
+}
+
+#[test]
+fn web_build_caches_need_their_project_file() {
+    let home = tempfile::tempdir().unwrap();
+    let caches = [
+        ("web/.next", "next-build"),
+        ("web/.nuxt", "nuxt-build"),
+        ("web/.svelte-kit", "sveltekit-build"),
+        ("web/.parcel-cache", "parcel-cache"),
+        ("web/.angular/cache", "angular-cache"),
+        ("web/.turbo/cache", "turbo-cache"),
+    ];
+    for (path, _) in &caches {
+        let unmarked = path.replacen("web", "notes", 1);
+        write_all(
+            home.path(),
+            &[&format!("{path}/data"), &format!("{unmarked}/data")],
+        );
+    }
+    write_all(
+        home.path(),
+        &[
+            "web/package.json",
+            "web/angular.json",
+            "web/turbo.json",
+            "web/.angular/proxy.conf.json",
+            // The link to a remote cache.
+            "web/.turbo/config.json",
+            // A checkout of a branch called "next".
+            "site/package.json",
+            "site/.next/.git",
+            "site/.next/page.js",
+        ],
+    );
+
+    assert_eq!(listed_caches(home.path(), "project"), expected(&caches));
+}
+
+#[test]
+#[cfg(unix)]
 fn caches_below_a_linked_tool_directory_are_left_alone() {
     let home = tempfile::tempdir().unwrap();
     write_all(
@@ -2443,10 +2535,11 @@ fn caches_below_a_linked_tool_directory_are_left_alone() {
             "work/repos/source",
             "work/cache/source",
             "work/downloads/source",
+            "work/berry/cache/source",
             ".cache/uv/data",
         ],
     );
-    for tool in ["prek", "Homebrew"] {
+    for tool in ["prek", "pypoetry", "Homebrew"] {
         std::os::unix::fs::symlink(
             home.path().join("work"),
             home.path().join(".cache").join(tool),
@@ -2454,10 +2547,16 @@ fn caches_below_a_linked_tool_directory_are_left_alone() {
         .unwrap();
     }
 
-    assert_eq!(
-        listed_caches(home.path(), "global"),
-        expected(&[(".cache/uv", "uv-cache")])
-    );
+    let yarn = home.path().join(".yarn");
+    std::os::unix::fs::symlink(home.path().join("work"), &yarn).unwrap();
+
+    let only_uv = expected(&[(".cache/uv", "uv-cache")]);
+    assert_eq!(listed_caches(home.path(), "global"), only_uv);
+
+    fs::remove_file(&yarn).unwrap();
+    fs::create_dir(&yarn).unwrap();
+    std::os::unix::fs::symlink(home.path().join("work/berry"), yarn.join("berry")).unwrap();
+    assert_eq!(listed_caches(home.path(), "global"), only_uv);
 }
 
 #[test]

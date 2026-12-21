@@ -127,6 +127,13 @@ pub fn catalog() -> Vec<CatalogEntry> {
         ),
         entry!("uv-cache", "python", Global, "uv package cache", true),
         entry!(
+            "poetry-cache",
+            "python",
+            Global,
+            "Poetry package cache; its virtual environments are not included",
+            true
+        ),
+        entry!(
             "pre-commit-cache",
             "python",
             Global,
@@ -139,6 +146,48 @@ pub fn catalog() -> Vec<CatalogEntry> {
             Project,
             "Node dependency installation",
             true
+        ),
+        entry!(
+            "next-build",
+            "javascript",
+            Project,
+            "Next.js build output and cache",
+            false
+        ),
+        entry!(
+            "nuxt-build",
+            "javascript",
+            Project,
+            "Nuxt generated project files and build output",
+            false
+        ),
+        entry!(
+            "sveltekit-build",
+            "javascript",
+            Project,
+            "SvelteKit generated project files and build output",
+            false
+        ),
+        entry!(
+            "angular-cache",
+            "javascript",
+            Project,
+            "Angular CLI build cache",
+            false
+        ),
+        entry!(
+            "turbo-cache",
+            "javascript",
+            Project,
+            "Turborepo local task cache",
+            false
+        ),
+        entry!(
+            "parcel-cache",
+            "javascript",
+            Project,
+            "Parcel build cache",
+            false
         ),
         entry!(
             "npm-cache",
@@ -170,6 +219,41 @@ pub fn catalog() -> Vec<CatalogEntry> {
             true
         ),
         entry!(
+            "yarn-cache",
+            "javascript",
+            Global,
+            "Yarn package cache",
+            true
+        ),
+        entry!(
+            "node-gyp-cache",
+            "javascript",
+            Global,
+            "Node.js headers downloaded by node-gyp",
+            true
+        ),
+        entry!(
+            "electron-cache",
+            "javascript",
+            Global,
+            "Electron downloaded releases",
+            true
+        ),
+        entry!(
+            "puppeteer-cache",
+            "javascript",
+            Global,
+            "Puppeteer downloaded browsers",
+            true
+        ),
+        entry!(
+            "cypress-cache",
+            "javascript",
+            Global,
+            "Cypress downloaded application versions",
+            true
+        ),
+        entry!(
             "playwright-cache",
             "javascript",
             Global,
@@ -181,6 +265,20 @@ pub fn catalog() -> Vec<CatalogEntry> {
             "go",
             Global,
             "Go compiler build cache",
+            false
+        ),
+        entry!(
+            "golangci-lint-cache",
+            "go",
+            Global,
+            "golangci-lint analysis cache",
+            false
+        ),
+        entry!(
+            "goimports-cache",
+            "go",
+            Global,
+            "goimports module index",
             false
         ),
         entry!(
@@ -290,6 +388,13 @@ pub fn catalog() -> Vec<CatalogEntry> {
             true
         ),
         entry!(
+            "cocoapods-cache",
+            "swift",
+            Global,
+            "CocoaPods download cache",
+            true
+        ),
+        entry!(
             "xcode-derived-data",
             "swift",
             Global,
@@ -332,6 +437,7 @@ pub fn catalog() -> Vec<CatalogEntry> {
             false
         ),
         entry!("ccache", "cpp", Global, "ccache compiler cache", false),
+        entry!("sccache", "cpp", Global, "sccache compiler cache", false),
         entry!(
             "zig-project-cache",
             "zig",
@@ -414,6 +520,13 @@ pub fn catalog() -> Vec<CatalogEntry> {
             Global,
             "Hugging Face models and datasets (scan only; large downloads that may be gated or removed upstream)",
             true
+        ),
+        entry!(
+            "wasmtime-cache",
+            "wasm",
+            Global,
+            "Wasmtime compiled module cache",
+            false
         ),
         entry!(
             "homebrew-downloads",
@@ -555,6 +668,28 @@ pub(crate) fn identify_named_cache(path: &Path) -> Option<ProjectKind> {
         }
         "node_modules" if has_any_file(parent, &["package.json", "deno.json", "deno.jsonc"]) => {
             Some(project("node-modules", "javascript", true))
+        }
+        ".next" if is_web_build(path, parent) => Some(project("next-build", "javascript", false)),
+        ".nuxt" if is_web_build(path, parent) => Some(project("nuxt-build", "javascript", false)),
+        ".svelte-kit" if is_web_build(path, parent) => {
+            Some(project("sveltekit-build", "javascript", false))
+        }
+        ".parcel-cache" if is_web_build(path, parent) => {
+            Some(project("parcel-cache", "javascript", false))
+        }
+        // Both tools own only this part of their directory. Next to it, `.turbo`
+        // holds the link to a remote cache.
+        "cache" => {
+            let root = parent.parent()?;
+            match parent.file_name()?.to_str()? {
+                ".angular" if root.join("angular.json").is_file() => {
+                    Some(project("angular-cache", "javascript", false))
+                }
+                ".turbo" if has_any_file(root, &["turbo.json", "turbo.jsonc"]) => {
+                    Some(project("turbo-cache", "javascript", false))
+                }
+                _ => None,
+            }
         }
         ".gradle" if is_gradle_project(parent) => {
             Some(project("gradle-project-cache", "jvm", false))
@@ -731,6 +866,12 @@ fn xdg_dir(variable: &str) -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
+/// Whether a directory with the name of a build cache belongs to the JavaScript
+/// project around it, and is not a checkout that happens to have that name.
+fn is_web_build(path: &Path, project: &Path) -> bool {
+    project.join("package.json").is_file() && !path.join(".git").exists()
+}
+
 /// The parts of a tool's directory that can be rebuilt. Like a cache that is a
 /// symbolic link itself, one below a linked directory is left alone.
 fn parts_of(
@@ -859,6 +1000,45 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
                 global(mac_caches.join("go-build"), "go-build-cache", "go", false),
                 global(mac_caches.join("composer"), "composer-cache", "php", true),
                 global(mac_caches.join("ccache"), "ccache", "cpp", false),
+                global(mac_caches.join("Yarn"), "yarn-cache", "javascript", true),
+                global(
+                    mac_caches.join("node-gyp"),
+                    "node-gyp-cache",
+                    "javascript",
+                    true,
+                ),
+                global(
+                    mac_caches.join("electron"),
+                    "electron-cache",
+                    "javascript",
+                    true,
+                ),
+                global(
+                    mac_caches.join("Cypress"),
+                    "cypress-cache",
+                    "javascript",
+                    true,
+                ),
+                global(
+                    mac_caches.join("golangci-lint"),
+                    "golangci-lint-cache",
+                    "go",
+                    false,
+                ),
+                global(mac_caches.join("goimports"), "goimports-cache", "go", false),
+                global(mac_caches.join("Mozilla.sccache"), "sccache", "cpp", false),
+                global(
+                    mac_caches.join("BytecodeAlliance.wasmtime"),
+                    "wasmtime-cache",
+                    "wasm",
+                    false,
+                ),
+                global(
+                    mac_caches.join("CocoaPods"),
+                    "cocoapods-cache",
+                    "swift",
+                    true,
+                ),
                 global(mac_caches.join("trivy"), "trivy-cache", "security", true),
                 global(
                     home.join("Library/pnpm/store"),
@@ -881,6 +1061,19 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
             ]);
         }
 
+        // Puppeteer uses this path on every platform, whatever XDG_CACHE_HOME says.
+        paths.push(global(
+            home.join(".cache/puppeteer"),
+            "puppeteer-cache",
+            "javascript",
+            true,
+        ));
+        paths.extend(parts_of(
+            &home.join(".yarn"),
+            &["berry/cache"],
+            "yarn-cache",
+            "javascript",
+        ));
         add_npx_caches(home, &mut paths);
         add_ruby_gem_caches(home, &mut paths);
         if cfg!(target_os = "macos") {
@@ -901,6 +1094,19 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
             global(cache.join("ccache"), "ccache", "cpp", false),
             global(cache.join("zig"), "zig-global-cache", "zig", true),
             global(cache.join("composer"), "composer-cache", "php", true),
+            global(cache.join("yarn"), "yarn-cache", "javascript", true),
+            global(cache.join("node-gyp"), "node-gyp-cache", "javascript", true),
+            global(cache.join("electron"), "electron-cache", "javascript", true),
+            global(cache.join("Cypress"), "cypress-cache", "javascript", true),
+            global(
+                cache.join("golangci-lint"),
+                "golangci-lint-cache",
+                "go",
+                false,
+            ),
+            global(cache.join("goimports"), "goimports-cache", "go", false),
+            global(cache.join("sccache"), "sccache", "cpp", false),
+            global(cache.join("wasmtime"), "wasmtime-cache", "wasm", false),
             global(cache.join("trivy"), "trivy-cache", "security", true),
         ]);
     }
@@ -918,6 +1124,12 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
         .filter(|_| cfg!(target_os = "macos"))
         .map(|home| home.join("Library/Caches"));
     for caches in mac_caches.iter().chain(&cache) {
+        paths.extend(parts_of(
+            &caches.join("pypoetry"),
+            &["cache", "artifacts"],
+            "poetry-cache",
+            "python",
+        ));
         paths.extend(parts_of(
             &caches.join("Homebrew"),
             &["downloads"],

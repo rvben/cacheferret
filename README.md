@@ -196,19 +196,20 @@ release covers:
 | ecosystem | project caches | shared caches |
 | --- | --- | --- |
 | Rust | Cargo `target/`, and the incremental compilation cache inside it | Cargo registry and git checkouts, and each installed rustup toolchain that is not the default, an override or `RUSTUP_TOOLCHAIN` (removed with `rustup toolchain uninstall`; scan-only while a scanned project pins it) |
-| Python | virtualenvs, bytecode, pytest, mypy, Ruff, tox, nox | pip, uv, and pre-commit/prek |
-| JavaScript | `node_modules` | npm, npx (one entry per set of packages), pnpm, Bun, Deno, and Playwright |
-| Go | — | compiler and module caches |
+| Python | virtualenvs, bytecode, pytest, mypy, Ruff, tox, nox | pip, uv, Poetry downloads (not its virtualenvs), and pre-commit/prek (not the unstaged changes prek saves) |
+| JavaScript | `node_modules`, Next.js, Nuxt and SvelteKit output, and Angular, Turborepo and Parcel caches | npm, npx (one entry per set of packages), pnpm, Yarn, Bun, Deno, node-gyp, Electron, Playwright, Puppeteer, and Cypress |
+| Go | — | compiler, module, golangci-lint, and goimports caches |
 | JVM/Android | Gradle output and project cache, Maven `target/` | Gradle and Plugin Verifier; Maven repository (scan-only) |
 | .NET | `bin/`, `obj/` | NuGet packages |
 | Ruby/PHP | Bundler and Composer dependencies | RubyGems and Composer caches |
-| Swift | SwiftPM `.build/` | SwiftPM caches and Xcode DerivedData |
+| Swift | SwiftPM `.build/` | SwiftPM caches, CocoaPods, and Xcode DerivedData |
 | Xcode | — | iOS, watchOS, tvOS, and visionOS DeviceSupport symbols, one entry per device and OS build; shut-down simulator devices that have installed apps (removed with `xcrun simctl delete`); simulator runtimes that `simctl` reports as deletable and no booted device uses (removed with `xcrun simctl runtime delete`), unprotected regardless of age once a newer runtime for the same platform is installed and the old one's devices are all shut down and hold no apps |
-| C/C++ | verified CMake build trees | ccache |
+| C/C++ | verified CMake build trees | ccache and sccache |
 | Zig/Dart/Elixir | project build and dependency state | Zig, pub, and Hex caches |
 | Haskell | Stack and Cabal project output | Stack and Cabal stores |
 | Terraform/R | modules, providers, renv project libraries | configured provider; renv cache (scan-only) |
 | macOS | — | Chrome signing clones, temporary build caches, and large temporary workspaces (scan-only) |
+| WebAssembly | - | Wasmtime compiled modules |
 | Homebrew | - | downloaded bottles, casks, and sources; installed versions are not touched |
 | AI | - | Hugging Face models and datasets (scan-only) |
 | Security | - | Trivy databases and scan results |
