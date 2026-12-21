@@ -32,7 +32,7 @@ pub fn contract() -> Value {
                 "media_type": "application/x-terminal",
                 "errors": ["invalid_input", "io"],
                 "stability": "stable",
-                "example": {"args": ["--root", ".", "--scope", "project"]}
+                "example": {"args": ["tui", "--root", ".", "--scope", "project"]}
             },
             {
                 "name": "scan",
@@ -50,7 +50,7 @@ pub fn contract() -> Value {
                 "output_fields": candidate_fields(),
                 "errors": ["invalid_input", "io"],
                 "stability": "stable",
-                "example": {"args": ["--scope", "project", "--root", ".", "--limit", "10"]}
+                "example": {"args": ["scan", "--scope", "project", "--root", ".", "--limit", "10"]}
             },
             {
                 "name": "docker",
@@ -68,7 +68,7 @@ pub fn contract() -> Value {
                 "output_fields": native_resource_fields(),
                 "errors": ["invalid_input"],
                 "stability": "stable",
-                "example": {"args": ["--fields", "kind,reclaimable_bytes"]}
+                "example": {"args": ["docker", "--fields", "kind,reclaimable_bytes"]}
             },
             {
                 "name": "docker clean",
@@ -82,7 +82,7 @@ pub fn contract() -> Value {
                 "output_fields": native_clean_fields(),
                 "errors": ["invalid_input", "confirmation_required", "native_unavailable", "native_protocol"],
                 "stability": "stable",
-                "example": {"args": ["--dry-run"]}
+                "example": {"args": ["docker", "clean", "--dry-run"]}
             },
             {
                 "name": "clean",
@@ -153,7 +153,7 @@ pub fn contract() -> Value {
                 ],
                 "errors": ["invalid_input", "confirmation_required", "conflict", "io"],
                 "stability": "stable",
-                "example": {"args": ["--root", ".", "--dry-run"]}
+                "example": {"args": ["clean", "--root", ".", "--dry-run"]}
             },
             {
                 "name": "catalog",
@@ -177,7 +177,7 @@ pub fn contract() -> Value {
                     {"name": "cleanable", "type": "boolean"}
                 ],
                 "stability": "stable",
-                "example": {"args": []}
+                "example": {"args": ["catalog"]}
             },
             {
                 "name": "schema",
