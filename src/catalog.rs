@@ -719,9 +719,16 @@ fn is_hugging_face_hub(path: &Path) -> bool {
 }
 
 fn cache_dir() -> Option<PathBuf> {
-    env::var_os("XDG_CACHE_HOME")
+    xdg_dir("XDG_CACHE_HOME").or_else(|| home_dir().map(|home| home.join(".cache")))
+}
+
+/// The directory a variable of the XDG specification names. The specification
+/// says to ignore a relative path, which would name a different directory in
+/// every project.
+fn xdg_dir(variable: &str) -> Option<PathBuf> {
+    env::var_os(variable)
         .map(PathBuf::from)
-        .or_else(|| home_dir().map(|home| home.join(".cache")))
+        .filter(|path| path.is_absolute())
 }
 
 /// The parts of a tool's directory that can be rebuilt. Like a cache that is a
@@ -784,9 +791,8 @@ fn scan_only_stores(home: Option<&Path>, cache: Option<&Path>) -> Vec<GlobalPath
 pub(crate) fn global_paths() -> Vec<GlobalPath> {
     let home = home_dir();
     let cache = cache_dir();
-    let data = env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|home| home.join(".local/share")));
+    let data =
+        xdg_dir("XDG_DATA_HOME").or_else(|| home.as_ref().map(|home| home.join(".local/share")));
 
     let mut paths = scan_only_stores(home.as_deref(), cache.as_deref());
     if let Some(home) = &home {

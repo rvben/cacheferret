@@ -2459,3 +2459,21 @@ fn caches_below_a_linked_tool_directory_are_left_alone() {
         expected(&[(".cache/uv", "uv-cache")])
     );
 }
+
+#[test]
+fn a_relative_cache_home_does_not_make_project_directories_caches() {
+    let home = tempfile::tempdir().unwrap();
+    write_all(home.path(), &["app/pip/main.py", ".cache/uv/data"]);
+    let out = Command::new(BIN)
+        .args(["scan", "--scope", "global", "--fields", "kind"])
+        .current_dir(home.path().join("app"))
+        .env("HOME", home.path())
+        .env("XDG_CACHE_HOME", ".")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+
+    assert!(text.contains("uv-cache"), "{text}");
+    assert!(!text.contains("pip-cache"), "{text}");
+}
