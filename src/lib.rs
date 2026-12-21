@@ -25,10 +25,10 @@ pub use docker::{
 };
 pub use error::Error;
 pub use model::{
-    CacheCandidate, CacheScope, CatalogEntry, CleanReport, CleanTarget, DiscoveredCache,
+    Breakdown, CacheCandidate, CacheScope, CatalogEntry, CleanReport, CleanTarget, DiscoveredCache,
     DiscoveryEvent, DiscoveryOptions, DockerImage, FilesystemSpaceDelta, NativeCleanReport,
     NativeDiagnostic, NativeReport, NativeResource, NativeTrim, OutputFormat, ScanReport,
-    ScopeFilter, SkippedImage, UnusedDockerImages, outermost, unique_image_bytes,
+    ScopeFilter, SkippedImage, UnusedDockerImages, breakdown, outermost, unique_image_bytes,
 };
 pub use scanner::{
     discover, discover_with_progress, discover_with_progress_prioritized, refresh_candidate,

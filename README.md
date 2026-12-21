@@ -75,7 +75,8 @@ cacheferret clean --scope global --include-recent --yes
 Inside the TUI, use the arrow keys or `j`/`k` to move, `Space` to select and
 advance, `a` to toggle all visible caches, and `d` to delete the selection or
 focused cache. Use `/` to filter and `Tab` to cycle scopes. Risky batches use a
-single compact `y`/`n` prompt. Press `?` for the complete shortcut guide.
+single compact `y`/`n` prompt. Press `w` to read what the scan could not check
+and `?` for the complete shortcut guide.
 Catalog entries marked scan-only are excluded from focused deletion, `a` batch
 selection, and CLI cleanup. Select one individually with `Space` to request a
 manual override; `d` then requires confirmation and repeats the safety checks.
@@ -107,6 +108,11 @@ cacheferret scan --limit 20 --fields kind,path,bytes |
 cacheferret docker --fields kind,reclaimable_bytes |
   jq '.items[] | select(.reclaimable_bytes > 1073741824)'
 ```
+
+Every scan splits its total by what a routine cleanup would do with it:
+`cleanable_bytes` can go now, `protected_bytes` was used recently or has an
+unknown age, and `scan_only_bytes` is never cleaned automatically. The TUI
+header and the text output show the same split.
 
 ## Safety model
 

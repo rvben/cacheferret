@@ -1865,3 +1865,27 @@ fn a_booted_device_without_a_data_path_still_blocks_its_runtime() {
         .unwrap();
     assert_eq!(ios["cleanable"], false, "{scan}");
 }
+
+#[test]
+fn a_refusal_without_a_terminal_counts_a_nested_cache_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path().join("target/debug");
+    fs::create_dir_all(profile.join("incremental")).unwrap();
+    fs::create_dir(profile.join(".fingerprint")).unwrap();
+    fs::write(profile.join(".cargo-lock"), "").unwrap();
+    fs::write(profile.join("incremental/state"), [0_u8; 32]).unwrap();
+    fs::write(temp.path().join("Cargo.toml"), "[package]\nname='demo'\n").unwrap();
+    let out = Command::new(BIN)
+        .args(["clean", "--scope", "project", "--include-recent", "--root"])
+        .arg(temp.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let error = error_envelope(&stderr);
+    assert_eq!(error["kind"], "confirmation_required");
+    assert!(
+        error["message"].as_str().unwrap().contains(" 1 "),
+        "{stderr}"
+    );
+}

@@ -217,6 +217,10 @@ In scope:
   simulator devices (`xcrun simctl delete`), and deletable Xcode simulator
   runtimes (`xcrun simctl runtime delete`). Each is re-inspected immediately
   before removal and refused when it is in use.
+- One size split everywhere (TUI header, text, and JSON): cleanable now,
+  protected as recent, and scan-only, adding up to the total.
+- Every scan warning readable where it is counted: `w` in the TUI, the text
+  output, and `warnings` in JSON.
 - Human-readable terminal output and clispec.dev v0.3 JSON behavior.
 - macOS and Linux on x86_64 and aarch64.
 

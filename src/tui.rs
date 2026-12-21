@@ -5,15 +5,16 @@ mod snapshot;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io::{IsTerminal, Stdout};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use cacheferret::{
-    CacheCandidate, CacheScope, CleanReport, DiscoveredCache, DiscoveryEvent, DiscoveryOptions,
-    Error, NativeCleanReport, NativeDiagnostic, NativeReport, NativeResource, ScanReport,
-    ScopeFilter, clean_candidates, discover_with_progress_prioritized, format_bytes,
-    format_signed_bytes, inspect_docker, preview_docker_build_cache, prune_docker_build_cache,
+    Breakdown, CacheCandidate, CacheScope, CleanReport, DiscoveredCache, DiscoveryEvent,
+    DiscoveryOptions, Error, NativeCleanReport, NativeDiagnostic, NativeReport, NativeResource,
+    ScanReport, ScopeFilter, breakdown, clean_candidates, discover_with_progress_prioritized,
+    format_bytes, format_signed_bytes, inspect_docker, outermost, preview_docker_build_cache,
+    prune_docker_build_cache,
 };
 use crossterm::cursor;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -291,6 +292,10 @@ struct App {
     native_status: Option<String>,
     visible_native: Vec<usize>,
     warnings: Vec<String>,
+    /// First row shown while the warnings are open.
+    open_warning: Option<usize>,
+    /// Sizes of the listed caches, brought up to date for each frame.
+    totals: Breakdown,
     scan_discovered: usize,
     scan_pending_paths: HashSet<PathBuf>,
     scan_measured_paths: HashSet<PathBuf>,
@@ -369,6 +374,8 @@ impl App {
             selected: HashSet::new(),
             selected_native: HashSet::new(),
             show_help: false,
+            open_warning: None,
+            totals: Breakdown::default(),
             scan_started: Instant::now(),
             pending_delete: Vec::new(),
             pending_native: None,
@@ -603,11 +610,20 @@ impl App {
             .collect()
     }
 
+    /// What deleting the selection acts on. A cache inside another selected one
+    /// goes with it.
+    fn selected_targets(&self) -> Vec<&CacheCandidate> {
+        outermost(
+            self.candidates
+                .iter()
+                .filter(|candidate| self.selected.contains(&candidate.path)),
+        )
+    }
+
     fn selected_bytes(&self) -> u64 {
         let filesystem: u64 = self
-            .candidates
-            .iter()
-            .filter(|candidate| self.selected.contains(&candidate.path))
+            .selected_targets()
+            .into_iter()
             .map(|candidate| candidate.bytes)
             .sum();
         let native: u64 = self
@@ -620,7 +636,7 @@ impl App {
     }
 
     fn selected_count(&self) -> usize {
-        self.selected.len() + self.selected_native.len()
+        self.selected_targets().len() + self.selected_native.len()
     }
 
     fn selected_native_resource(&self) -> Option<NativeResource> {
@@ -830,7 +846,7 @@ impl App {
     fn handle_worker(&mut self, message: WorkerMessage, tx: &Sender<WorkerMessage>) {
         match message {
             WorkerMessage::ScanDiscovered(cache) => {
-                if self.removed_during_scan.contains(&cache.path) {
+                if is_within(&cache.path, &self.removed_during_scan) {
                     return;
                 }
                 let focused = self.focused_key();
@@ -851,7 +867,7 @@ impl App {
                 }
             }
             WorkerMessage::ScanMeasured(candidate) => {
-                if self.removed_during_scan.contains(&candidate.path) {
+                if is_within(&candidate.path, &self.removed_during_scan) {
                     return;
                 }
                 let focused = self.focused_key();
@@ -885,7 +901,7 @@ impl App {
                 self.candidates = report
                     .candidates
                     .into_iter()
-                    .filter(|candidate| !self.removed_during_scan.contains(&candidate.path))
+                    .filter(|candidate| !is_within(&candidate.path, &self.removed_during_scan))
                     .collect();
                 self.measuring.clear();
                 self.remembered.clear();
@@ -1038,13 +1054,13 @@ impl App {
                 let cleaned: HashSet<PathBuf> = filesystem.cleaned_paths.iter().cloned().collect();
                 self.removed_during_scan.extend(cleaned.iter().cloned());
                 self.candidates
-                    .retain(|candidate| !cleaned.contains(&candidate.path));
+                    .retain(|candidate| !is_within(&candidate.path, &cleaned));
                 self.measuring
-                    .retain(|candidate| !cleaned.contains(&candidate.path));
+                    .retain(|candidate| !is_within(&candidate.path, &cleaned));
                 self.scan_pending_paths
-                    .retain(|path| !cleaned.contains(path));
-                self.remembered.retain(|path, _| !cleaned.contains(path));
-                self.selected.retain(|path| !cleaned.contains(path));
+                    .retain(|path| !is_within(path, &cleaned));
+                self.remembered.retain(|path, _| !is_within(path, &cleaned));
+                self.selected.retain(|path| !is_within(path, &cleaned));
                 let native_message = match native {
                     Some(Ok(report)) => {
                         self.selected_native.remove(&report.kind);
@@ -1190,8 +1206,8 @@ impl App {
         }
         self.phase = Phase::Reviewing;
         self.scan_started = Instant::now();
-        self.deleting = candidates
-            .iter()
+        self.deleting = outermost(&candidates)
+            .into_iter()
             .map(|candidate| candidate.path.clone())
             .collect();
         self.deleting_native = native.is_some();
@@ -1219,8 +1235,8 @@ impl App {
         }
         self.phase = Phase::Cleaning;
         self.scan_started = Instant::now();
-        self.deleting = candidates
-            .iter()
+        self.deleting = outermost(&candidates)
+            .into_iter()
             .map(|candidate| candidate.path.clone())
             .collect();
         self.deleting_native = native.is_some();
@@ -1234,6 +1250,12 @@ impl App {
             });
         });
     }
+}
+
+/// Whether `path` is one of `directories` or lies inside one.
+fn is_within(path: &Path, directories: &HashSet<PathBuf>) -> bool {
+    path.ancestors()
+        .any(|ancestor| directories.contains(ancestor))
 }
 
 /// Unused tagged images are removed from the CLI, where the confirmation can
@@ -1485,10 +1507,22 @@ fn handle_key(app: &mut App, key: KeyEvent, tx: &Sender<WorkerMessage>) {
         }
         return;
     }
+    if let Some(first) = app.open_warning {
+        app.open_warning = match key.code {
+            KeyCode::Esc | KeyCode::Char('w' | 'q') => None,
+            KeyCode::Down | KeyCode::Char('j') => Some(first.saturating_add(1)),
+            KeyCode::Up | KeyCode::Char('k') => Some(first.saturating_sub(1)),
+            KeyCode::PageDown => Some(first.saturating_add(10)),
+            KeyCode::PageUp => Some(first.saturating_sub(10)),
+            _ => Some(first),
+        };
+        return;
+    }
     match app.phase {
         Phase::Scanning => match key.code {
             KeyCode::Char('q') | KeyCode::Esc => app.should_quit = true,
             KeyCode::Char('?') => app.show_help = true,
+            KeyCode::Char('w') => app.open_warning = Some(0),
             KeyCode::Char('/') => {
                 app.focus_user_owned = true;
                 app.editing_filter = true;
@@ -1537,6 +1571,7 @@ fn handle_key(app: &mut App, key: KeyEvent, tx: &Sender<WorkerMessage>) {
         Phase::Ready => match key.code {
             KeyCode::Char('q') => app.should_quit = true,
             KeyCode::Char('?') => app.show_help = true,
+            KeyCode::Char('w') => app.open_warning = Some(0),
             KeyCode::Char('/') => {
                 app.focus_user_owned = true;
                 app.editing_filter = true;
@@ -1600,6 +1635,7 @@ fn render(frame: &mut Frame, app: &mut App) {
             Constraint::Length(2),
         ])
         .split(area);
+    app.totals = breakdown(&app.candidates, RECENT_DAYS);
     render_header(frame, sections[0], app);
     match app.phase {
         Phase::Scanning
@@ -1617,12 +1653,38 @@ fn render(frame: &mut Frame, app: &mut App) {
 
     if app.show_help {
         render_help(frame, area, app);
+    } else if let Some(first) = app.open_warning {
+        render_warnings(frame, area, app, first);
     } else if app.phase == Phase::Confirming {
         render_confirmation(frame, area, app);
     } else if app.phase == Phase::Reviewing {
         render_reviewing(frame, area, app);
     } else if app.phase == Phase::Cleaning {
         render_cleaning(frame, area, app);
+    }
+}
+
+/// Header columns taken by everything but the status word and the summary.
+const HEADER_PREFIX_WIDTH: usize = 23;
+
+/// Join `(rank, text)` parts in their given order, leaving out the parts with
+/// the highest rank until the line fits in `width` columns.
+fn fit_parts(mut parts: Vec<(u8, String)>, separator: &str, width: usize) -> String {
+    loop {
+        let line = parts
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join(separator);
+        if parts.len() <= 1 || line.chars().count() <= width {
+            return line;
+        }
+        let least = parts
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, (rank, _))| *rank)
+            .map_or(0, |(index, _)| index);
+        parts.remove(least);
     }
 }
 
@@ -1636,21 +1698,15 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         Phase::Failed => ("SCAN FAILED", palette.danger),
         _ => ("READY", palette.success),
     };
-    let total_bytes: u64 = app.candidates.iter().map(|candidate| candidate.bytes).sum();
     let native_reclaimable: u64 = app.native_resources.iter().fold(0_u64, |total, resource| {
         total.saturating_add(resource.reclaimable_bytes)
     });
-    let native_summary = if app.native_resources.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "  {}  Docker {} reclaimable",
-            app.ui.separator().trim(),
-            format_bytes(native_reclaimable)
-        )
-    };
+    // A narrow header only has room to say that there are warnings.
+    let narrow = area.width < 76;
     let summary = if app.phase == Phase::Scanning {
-        if app.refreshing {
+        if narrow {
+            String::new()
+        } else if app.refreshing {
             format!(
                 "{} shown  {}  {} refreshed  {}  {} sizing",
                 app.candidates.len() + app.measuring.len(),
@@ -1668,26 +1724,47 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
                 app.ui.separator().trim(),
                 app.scan_pending(),
                 app.ui.separator().trim(),
-                format_bytes(total_bytes)
+                format_bytes(app.totals.total_bytes())
             )
         }
     } else {
-        let warnings = if app.warnings.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "  {}  {} paths skipped",
-                app.ui.separator().trim(),
-                app.warnings.len()
-            )
-        };
-        format!(
-            "{} caches  {}  {} apparent{}{}",
-            app.candidates.len(),
-            app.ui.separator().trim(),
-            format_bytes(total_bytes),
-            native_summary,
-            warnings
+        // Most useful first; what does not fit is left out from the end.
+        let mut parts = vec![
+            (2, format!("{} caches", app.candidates.len())),
+            (
+                3,
+                format!("{} apparent", format_bytes(app.totals.total_bytes())),
+            ),
+            (
+                0,
+                format!("{} cleanable", format_bytes(app.totals.cleanable_bytes)),
+            ),
+            (
+                4,
+                format!("{} recent", format_bytes(app.totals.protected_bytes)),
+            ),
+            (
+                5,
+                format!("{} scan-only", format_bytes(app.totals.scan_only_bytes)),
+            ),
+        ];
+        if !app.native_resources.is_empty() {
+            parts.push((
+                6,
+                format!("Docker {} reclaimable", format_bytes(native_reclaimable)),
+            ));
+        }
+        if !app.warnings.is_empty() {
+            let plural = if app.warnings.len() == 1 { "" } else { "s" };
+            parts.push((1, format!("{} warning{plural} (w)", app.warnings.len())));
+        }
+        if narrow {
+            parts.retain(|(rank, _)| *rank == 1);
+        }
+        fit_parts(
+            parts,
+            &format!("  {}  ", app.ui.separator().trim()),
+            (area.width as usize).saturating_sub(HEADER_PREFIX_WIDTH + status.len()),
         )
     };
     let brand_marker = if app.ui.unicode { "  ◉ " } else { "  o " };
@@ -1713,15 +1790,8 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
                 .fg(status_color)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(if area.width >= 76 { "   " } else { "" }),
-        Span::styled(
-            if area.width >= 76 {
-                summary
-            } else {
-                String::new()
-            },
-            Style::default().fg(palette.muted),
-        ),
+        Span::raw("   "),
+        Span::styled(summary, Style::default().fg(palette.muted)),
     ]);
     frame.render_widget(
         Paragraph::new(line).block(
@@ -2223,7 +2293,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App) {
         return;
     };
     let candidate = &app.candidates[index];
-    let total: u64 = app.candidates.iter().map(|item| item.bytes).sum();
+    let total = app.totals.total_bytes();
     let percent = if total == 0 {
         0
     } else {
@@ -2664,17 +2734,13 @@ fn render_confirmation(frame: &mut Frame, area: Rect, app: &App) {
         }
     }
     let reasons = reasons.join(app.ui.separator());
-    let bytes: u64 = app
-        .pending_delete
-        .iter()
-        .map(|candidate| candidate.bytes)
-        .sum();
-    let allocated_bytes: u64 = app
-        .pending_delete
+    let targets = outermost(&app.pending_delete);
+    let bytes: u64 = targets.iter().map(|candidate| candidate.bytes).sum();
+    let allocated_bytes: u64 = targets
         .iter()
         .map(|candidate| candidate.allocated_bytes)
         .sum();
-    let count = app.pending_delete.len();
+    let count = targets.len();
     let native_bytes = app
         .pending_native
         .as_ref()
@@ -2685,7 +2751,7 @@ fn render_confirmation(frame: &mut Frame, area: Rect, app: &App) {
             "Only ordinary build cache; images, containers, and volumes stay untouched".to_owned(),
         )
     } else if count == 1 && app.pending_native.is_none() {
-        let candidate = &app.pending_delete[0];
+        let candidate = targets[0];
         (
             format!("Delete {}?", candidate.kind),
             truncate_middle(
@@ -2840,11 +2906,14 @@ fn render_progress_modal(
     );
 }
 
+/// Height at which the detailed shortcut guide fits.
+const HELP_HEIGHT: u16 = 17;
+
 fn render_help(frame: &mut Frame, area: Rect, app: &App) {
     let palette = app.ui.palette;
-    let modal = centered_box(78, 16, area);
+    let modal = centered_box(78, HELP_HEIGHT, area);
     frame.render_widget(Clear, modal);
-    let compact = modal.width < 72;
+    let compact = modal.width < 72 || modal.height < HELP_HEIGHT;
     let rows = if compact {
         [
             ("Up/Down j/k", "Move"),
@@ -2854,6 +2923,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &App) {
             ("/", "Filter"),
             ("Tab", "Cycle scope"),
             ("s", "Cycle sort"),
+            ("w", "Show scan warnings"),
             ("r", "Scan again"),
             ("q / Ctrl+C", "Quit"),
         ]
@@ -2866,6 +2936,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &App) {
             ("/", "Filter by path, kind, or ecosystem"),
             ("Tab", "Cycle all, project, and global caches"),
             ("s", "Cycle size, age, and name sorting"),
+            ("w", "Show what the scan could not check"),
             ("r", "Scan again"),
             ("q / Ctrl+C", "Quit"),
         ]
@@ -2921,6 +2992,79 @@ fn render_help(frame: &mut Frame, area: Rect, app: &App) {
                 .style(Style::default().bg(palette.surface).fg(palette.text)),
         ),
         modal,
+    );
+}
+
+/// Split `text` into rows of at most `width` columns, at a space where the row
+/// has one. Nothing is dropped, so a path stays complete.
+fn wrap_rows(text: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    for character in text.chars() {
+        row.push(character);
+        while Span::raw(row.as_str()).width() > width && row.chars().count() > 1 {
+            let end = row
+                .trim_end()
+                .rfind(' ')
+                .map_or(row.len() - character.len_utf8(), |space| space + 1);
+            let rest = row.split_off(end);
+            rows.push(std::mem::replace(&mut row, rest));
+        }
+    }
+    rows.push(row);
+    rows
+}
+
+/// Show the warnings from row `first` on, and keep that row in range.
+fn render_warnings(frame: &mut Frame, area: Rect, app: &mut App, first: usize) {
+    let palette = app.ui.palette;
+    let modal = centered_box(100, 20, area);
+    frame.render_widget(Clear, modal);
+    let block = Block::default()
+        .title(format!(" Warnings ({}) ", app.warnings.len()))
+        .borders(Borders::ALL)
+        .border_type(app.ui.border())
+        .border_style(Style::default().fg(palette.info))
+        .style(Style::default().bg(palette.surface).fg(palette.text));
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(block.inner(modal));
+    frame.render_widget(block, modal);
+    let lines: Vec<Line> = if app.warnings.is_empty() {
+        vec![Line::from(if app.phase == Phase::Scanning {
+            "No warnings so far."
+        } else {
+            "The scan had no warnings."
+        })]
+    } else {
+        let width = sections[0].width as usize;
+        let height = sections[0].height as usize;
+        let mut rows: Vec<Line> = Vec::new();
+        for (warning, number) in app.warnings.iter().zip(1..) {
+            let number = format!("{number}. ");
+            for (index, row) in wrap_rows(&format!("{number}{warning}"), width)
+                .into_iter()
+                .enumerate()
+            {
+                rows.push(match row.strip_prefix(&number) {
+                    Some(text) if index == 0 => Line::from(vec![
+                        Span::styled(number.clone(), Style::default().fg(palette.muted)),
+                        Span::raw(text.to_owned()),
+                    ]),
+                    _ => Line::from(row),
+                });
+            }
+        }
+        let first = first.min(rows.len().saturating_sub(height));
+        app.open_warning = Some(first);
+        rows.into_iter().skip(first).take(height).collect()
+    };
+    frame.render_widget(Paragraph::new(lines), sections[0]);
+    frame.render_widget(
+        Paragraph::new(format!("j/k move{}Esc close", app.ui.separator()))
+            .style(Style::default().fg(palette.info)),
+        sections[1],
     );
 }
 
@@ -4200,5 +4344,212 @@ mod tests {
                 .all(|cell| cell.fg == Color::Reset && cell.bg == Color::Reset),
             "plain mode emitted terminal colors"
         );
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        let (tx, _rx) = mpsc::channel();
+        handle_key(app, KeyEvent::new(code, KeyModifiers::NONE), &tx);
+    }
+
+    #[test]
+    fn header_splits_the_total_and_drops_what_does_not_fit() {
+        let (_temp, _target, mut app) = project_app();
+        let mut scan_only = app.candidates[0].clone();
+        scan_only.path = PathBuf::from("/elsewhere/repository");
+        scan_only.bytes = 3 * 1024 * 1024;
+        scan_only.cleanable = false;
+        let mut old = scan_only.clone();
+        old.path = PathBuf::from("/elsewhere/old");
+        old.bytes = 5 * 1024 * 1024;
+        old.cleanable = true;
+        old.protected = false;
+        old.age_days = Some(30);
+        let mut recent = old.clone();
+        recent.path = PathBuf::from("/elsewhere/recent");
+        recent.bytes = 2 * 1024 * 1024;
+        recent.age_days = Some(1);
+        app.candidates = vec![scan_only, old, recent];
+        app.rebuild_visible();
+        app.warnings = vec!["one".to_owned(), "two".to_owned()];
+
+        let header = |app: &mut App, width| {
+            let text = render_text(app, width, 24);
+            text.lines().take(2).collect::<String>()
+        };
+        let wide = header(&mut app, 140);
+        for part in [
+            "3 caches",
+            "10.0 MiB apparent",
+            "5.0 MiB cleanable",
+            "2.0 MiB recent",
+            "3.0 MiB scan-only",
+            "2 warnings (w)",
+        ] {
+            assert!(wide.contains(part), "missing {part:?}\n{wide}");
+        }
+        let standard = header(&mut app, 80);
+        assert!(standard.contains("5.0 MiB cleanable"), "{standard}");
+        assert!(standard.contains("2 warnings (w)"), "{standard}");
+        assert!(!standard.contains("scan-only"), "{standard}");
+        let narrow = header(&mut app, 58);
+        assert!(narrow.contains("2 warnings (w)"), "{narrow}");
+        for width in 76..140 {
+            let line = header(&mut app, width);
+            let shown = line.trim_end();
+            assert!(
+                ["cleanable", "apparent", "recent", "scan-only", "(w)"]
+                    .iter()
+                    .any(|end| shown.trim_end_matches('─').trim_end().ends_with(end)),
+                "a part is cut off at width {width}: {shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_nested_cache_is_not_counted_twice_in_a_selection() {
+        let (_temp, _target, mut app) = project_app();
+        app.candidates[0].bytes = 5 * 1024 * 1024;
+        app.candidates[0].allocated_bytes = 6 * 1024 * 1024;
+        let mut inner = app.candidates[0].clone();
+        inner.path = inner.path.join("debug/incremental");
+        inner.bytes = 2 * 1024 * 1024;
+        inner.allocated_bytes = 2 * 1024 * 1024;
+        app.candidates.push(inner);
+        app.rebuild_visible();
+
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.selected.len(), 2);
+        assert_eq!(app.selected_bytes(), 5 * 1024 * 1024);
+
+        app.pending_delete = app.selected_candidates();
+        app.phase = Phase::Confirming;
+        let modal = render_text(&mut app, 140, 40);
+        assert!(modal.contains("6.0 MiB allocated"), "{modal}");
+        assert!(!modal.contains("8.0 MiB"), "{modal}");
+    }
+
+    #[test]
+    fn a_cache_goes_with_the_one_around_it() {
+        let (_temp, target, mut app) = project_app();
+        let target = target.canonicalize().unwrap();
+        let mut inner = app.candidates[0].clone();
+        inner.path = target.join("debug/incremental");
+        app.candidates.push(inner.clone());
+        app.rebuild_visible();
+        press(&mut app, KeyCode::Char('a'));
+
+        assert_eq!(app.selected.len(), 2);
+        let details = render_text(&mut app, 140, 40);
+        assert!(!details.contains("delete 2"), "{details}");
+        assert!(details.contains("1 selected"), "{details}");
+
+        app.pending_delete = app.selected_candidates();
+        app.phase = Phase::Confirming;
+        let modal = render_text(&mut app, 100, 30);
+        assert!(modal.contains("Delete cargo-target?"), "{modal}");
+
+        let filesystem = clean_candidates(&app.selected_candidates(), false);
+        assert_eq!(filesystem.cleaned_paths, [target]);
+        app.phase = Phase::Cleaning;
+        let (tx, _rx) = mpsc::channel();
+        app.handle_worker(
+            WorkerMessage::Clean {
+                filesystem,
+                native: Box::new(None),
+            },
+            &tx,
+        );
+        assert!(app.candidates.is_empty());
+        assert!(app.selected.is_empty());
+        app.handle_worker(WorkerMessage::ScanMeasured(inner), &tx);
+        assert!(app.candidates.is_empty(), "a late result came back");
+    }
+
+    #[test]
+    fn a_warning_longer_than_the_window_can_be_read_to_its_end() {
+        let mut app = test_app(options());
+        app.phase = Phase::Ready;
+        app.warnings = vec![format!("/{}: permission denied", "deep/".repeat(200))];
+        press(&mut app, KeyCode::Char('w'));
+        assert!(!render_text(&mut app, 58, 16).contains("permission denied"));
+        for _ in 0..10 {
+            press(&mut app, KeyCode::PageDown);
+            render_text(&mut app, 58, 16);
+        }
+        let end = render_text(&mut app, 58, 16);
+        assert!(end.contains("permission denied"), "{end}");
+    }
+
+    #[test]
+    fn wrapped_rows_keep_every_character_within_the_width() {
+        for text in [
+            "",
+            "a b",
+            "one two three four",
+            "/no/spaces/in/this/path",
+            "日本語のパス x",
+            "/aaa bbb界/file",
+        ] {
+            for width in 2..12 {
+                let rows = wrap_rows(text, width);
+                assert_eq!(rows.concat(), text);
+                for row in rows {
+                    assert!(
+                        Span::raw(row.trim_end()).width() <= width,
+                        "{row:?} at {width}"
+                    );
+                }
+            }
+        }
+        assert_eq!(wrap_rows("one two three", 8), ["one two ", "three"]);
+    }
+
+    #[test]
+    fn warnings_open_during_and_after_a_scan() {
+        let mut app = test_app(options());
+        app.warnings = (1..=40).map(|n| format!("reason number {n}")).collect();
+        for phase in [Phase::Scanning, Phase::Ready] {
+            app.phase = phase;
+            press(&mut app, KeyCode::Char('w'));
+            let open = render_text(&mut app, 58, 16);
+            assert!(open.contains("Warnings (40)"), "{open}");
+            assert!(open.contains("1. reason number 1 "), "{open}");
+            assert!(open.contains("Esc close"), "{open}");
+            for _ in 0..100 {
+                press(&mut app, KeyCode::Down);
+            }
+            let end = render_text(&mut app, 58, 16);
+            assert!(end.contains("40. reason number 40"), "{end}");
+            press(&mut app, KeyCode::Up);
+            assert!(render_text(&mut app, 58, 16).contains("39. reason number 39"));
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.should_quit);
+            assert!(!render_text(&mut app, 58, 16).contains("Warnings (40)"));
+        }
+
+        app.warnings.clear();
+        press(&mut app, KeyCode::Char('w'));
+        assert!(render_text(&mut app, 80, 24).contains("no warnings"));
+    }
+
+    #[test]
+    fn help_keeps_its_closing_hint_at_every_size() {
+        let mut app = test_app(options());
+        app.phase = Phase::Ready;
+        app.show_help = true;
+        for (width, height) in [(58, 16), (80, 16), (80, 18), (80, 19), (140, 40)] {
+            let output = render_text(&mut app, width, height);
+            for expected in ["Press ? or Esc to close", "Quit", "warnings"] {
+                let expected = if expected == "warnings" && output.contains("could not check") {
+                    "could not check"
+                } else {
+                    expected
+                };
+                assert!(
+                    output.contains(expected),
+                    "missing {expected:?} at {width}x{height}\n{output}"
+                );
+            }
+        }
     }
 }

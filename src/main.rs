@@ -8,11 +8,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use cacheferret::{
-    CacheCandidate, CleanReport, DiscoveryOptions, Error, NativeCleanReport, NativeDiagnostic,
-    NativeReport, NativeResource, OutputFormat, ScopeFilter, clean_candidates, default_roots,
-    discover, format_bytes, format_signed_bytes, inspect_docker, preview_docker_build_cache,
-    preview_unused_docker_images, prune_docker_build_cache, remove_unused_docker_images, schema,
-    unique_image_bytes,
+    Breakdown, CacheCandidate, CleanReport, DiscoveryOptions, Error, NativeCleanReport,
+    NativeDiagnostic, NativeReport, NativeResource, OutputFormat, ScopeFilter, breakdown,
+    clean_candidates, default_roots, discover, format_bytes, format_signed_bytes, inspect_docker,
+    outermost, preview_docker_build_cache, preview_unused_docker_images, prune_docker_build_cache,
+    remove_unused_docker_images, schema, unique_image_bytes,
 };
 use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
@@ -529,6 +529,7 @@ fn run_scan(args: ScanArgs, format: OutputFormat) -> Result<String, Error> {
     let total = report.candidates.len();
     let total_bytes = report.total_bytes();
     let total_allocated_bytes = report.total_allocated_bytes();
+    let parts = breakdown(&report.candidates, args.protect_days);
     let end = args.offset.saturating_add(args.limit).min(total);
     let page = if args.offset >= total {
         &[]
@@ -547,6 +548,9 @@ fn run_scan(args: ScanArgs, format: OutputFormat) -> Result<String, Error> {
                 "total": total,
                 "total_bytes": total_bytes,
                 "total_allocated_bytes": total_allocated_bytes,
+                "cleanable_bytes": parts.cleanable_bytes,
+                "protected_bytes": parts.protected_bytes,
+                "scan_only_bytes": parts.scan_only_bytes,
                 "returned": page.len(),
                 "offset": args.offset,
                 "limit": args.limit,
@@ -558,7 +562,7 @@ fn run_scan(args: ScanArgs, format: OutputFormat) -> Result<String, Error> {
         OutputFormat::Text => render_scan_text(
             page,
             total,
-            total_bytes,
+            parts,
             total_allocated_bytes,
             end < total,
             &report.warnings,
@@ -661,7 +665,7 @@ fn run_clean(args: CleanArgs, format: OutputFormat) -> Result<String, Error> {
         clean_candidates(&eligible, false)
     } else if !std::io::stdin().is_terminal() {
         return Err(Error::ConfirmationRequired {
-            count: eligible.len(),
+            count: outermost(&eligible).len(),
         });
     } else if prompt_for_confirmation(&eligible)? {
         clean_candidates(&eligible, false)
@@ -690,37 +694,7 @@ fn run_clean(args: CleanArgs, format: OutputFormat) -> Result<String, Error> {
 }
 
 fn prompt_for_confirmation(candidates: &[CacheCandidate]) -> Result<bool, Error> {
-    let bytes: u64 = candidates.iter().map(|candidate| candidate.bytes).sum();
-    let allocated_bytes: u64 = candidates
-        .iter()
-        .map(|candidate| candidate.allocated_bytes)
-        .sum();
-    let downloads = candidates
-        .iter()
-        .filter(|candidate| candidate.network_restore)
-        .count();
-    eprintln!("APPARENT\tALLOCATED\tRESTORE\tKIND\tPATH");
-    for candidate in candidates {
-        eprintln!(
-            "{}\t{}\t{}\t{}\t{}",
-            format_bytes(candidate.bytes),
-            format_bytes(candidate.allocated_bytes),
-            if candidate.network_restore {
-                "network"
-            } else {
-                "local"
-            },
-            candidate.kind,
-            candidate.display_name()
-        );
-    }
-    eprint!(
-        "Clean {} cache directories ({} apparent, {} allocated)? {} require downloads to restore. [y/N] ",
-        candidates.len(),
-        format_bytes(bytes),
-        format_bytes(allocated_bytes),
-        downloads
-    );
+    eprint!("{}", confirmation_text(candidates));
     std::io::stderr().flush().map_err(|source| Error::Io {
         path: PathBuf::from("<stderr>"),
         source,
@@ -738,20 +712,68 @@ fn prompt_for_confirmation(candidates: &[CacheCandidate]) -> Result<bool, Error>
     ))
 }
 
+/// The targets and the question. A cache inside another target goes with it, so
+/// only the outer one is listed and counted, as in the cleanup itself.
+fn confirmation_text(candidates: &[CacheCandidate]) -> String {
+    // A cache inside another one goes with it, so cleaning acts on and counts
+    // the outermost ones only.
+    let candidates = outermost(candidates);
+    let bytes: u64 = candidates.iter().map(|candidate| candidate.bytes).sum();
+    let allocated_bytes: u64 = candidates
+        .iter()
+        .map(|candidate| candidate.allocated_bytes)
+        .sum();
+    let downloads = candidates
+        .iter()
+        .filter(|candidate| candidate.network_restore)
+        .count();
+    let mut text = "APPARENT\tALLOCATED\tRESTORE\tKIND\tPATH\n".to_owned();
+    for candidate in &candidates {
+        text.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            format_bytes(candidate.bytes),
+            format_bytes(candidate.allocated_bytes),
+            if candidate.network_restore {
+                "network"
+            } else {
+                "local"
+            },
+            candidate.kind,
+            candidate.display_name()
+        ));
+    }
+    text.push_str(&format!(
+        "Clean {} cache directories ({} apparent, {} allocated)? {} require downloads to restore. [y/N] ",
+        candidates.len(),
+        format_bytes(bytes),
+        format_bytes(allocated_bytes),
+        downloads
+    ));
+    text
+}
+
 fn render_scan_text(
     page: &[CacheCandidate],
     total: usize,
-    total_bytes: u64,
+    parts: Breakdown,
     total_allocated_bytes: u64,
     truncated: bool,
     warnings: &[String],
 ) -> String {
-    let mut lines = vec![format!(
-        "Found {total} storage locations using {} apparent ({} allocated){}",
-        format_bytes(total_bytes),
-        format_bytes(total_allocated_bytes),
-        if truncated { " (output truncated)" } else { "" }
-    )];
+    let mut lines = vec![
+        format!(
+            "Found {total} storage locations using {} apparent ({} allocated){}",
+            format_bytes(parts.total_bytes()),
+            format_bytes(total_allocated_bytes),
+            if truncated { " (output truncated)" } else { "" }
+        ),
+        format!(
+            "{} cleanable now, {} protected as recent, {} scan-only",
+            format_bytes(parts.cleanable_bytes),
+            format_bytes(parts.protected_bytes),
+            format_bytes(parts.scan_only_bytes),
+        ),
+    ];
     lines.push("APPARENT\tALLOCATED\tAGE\tSCOPE\tKIND\tPATH".to_owned());
     lines.extend(page.iter().map(|candidate| {
         format!(
@@ -764,17 +786,49 @@ fn render_scan_text(
             candidate.scope,
             candidate.kind,
             candidate.display_name(),
-            match (&candidate.protection_note, candidate.protected) {
-                (_, true) => " [protected]".to_owned(),
-                (Some(note), false) => format!(" [{note}]"),
-                (None, false) => String::new(),
-            }
+            scan_text_note(candidate)
         )
     }));
     if !warnings.is_empty() {
-        lines.push(format!("{} paths could not be inspected", warnings.len()));
+        // Many directories can be unreadable, so the few warnings about
+        // anything else come first.
+        let (paths, others): (Vec<&String>, Vec<&String>) = warnings
+            .iter()
+            .partition(|warning| warning.starts_with('/'));
+        lines.push(match warnings.len() {
+            1 => "1 warning:".to_owned(),
+            count => format!("{count} warnings:"),
+        });
+        lines.extend(
+            others
+                .into_iter()
+                .chain(paths)
+                .take(MAX_TEXT_WARNINGS)
+                .map(|warning| format!("  {warning}")),
+        );
+        if warnings.len() > MAX_TEXT_WARNINGS {
+            lines.push(format!(
+                "  and {} more; --output json lists every warning",
+                warnings.len() - MAX_TEXT_WARNINGS
+            ));
+        }
     }
     lines.join("\n")
+}
+
+/// Warnings printed in full after a text scan.
+const MAX_TEXT_WARNINGS: usize = 20;
+
+/// What routine cleaning does differently for this cache, if anything.
+fn scan_text_note(candidate: &CacheCandidate) -> String {
+    if !candidate.cleanable {
+        return " [scan-only]".to_owned();
+    }
+    match (&candidate.protection_note, candidate.protected) {
+        (_, true) => " [protected]".to_owned(),
+        (Some(note), false) => format!(" [{note}]"),
+        (None, false) => String::new(),
+    }
 }
 
 fn render_docker_text(report: &NativeReport, page: &[NativeResource], truncated: bool) -> String {
@@ -1224,5 +1278,38 @@ fn emit_error(error: &Error, format: OutputFormat) {
             }
             eprintln!("{}", json!({"error": body}));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn a_confirmation_lists_and_counts_a_nested_cache_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let incremental = temp.path().join("target/debug/incremental");
+        fs::create_dir_all(&incremental).unwrap();
+        fs::write(temp.path().join("Cargo.toml"), "[package]\nname='demo'\n").unwrap();
+        fs::create_dir(temp.path().join("target/debug/.fingerprint")).unwrap();
+        fs::write(temp.path().join("target/debug/.cargo-lock"), "").unwrap();
+        fs::write(incremental.join("state"), [0_u8; 32]).unwrap();
+        let report = discover(&DiscoveryOptions {
+            roots: vec![temp.path().to_path_buf()],
+            scope: ScopeFilter::Project,
+            kinds: Vec::new(),
+            protect_days: 7,
+        })
+        .unwrap();
+        assert_eq!(report.candidates.len(), 2);
+
+        let text = confirmation_text(&report.candidates);
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(
+            text.contains("Clean 1 cache directories (32 B apparent"),
+            "{text}"
+        );
     }
 }

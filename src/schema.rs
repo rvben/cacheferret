@@ -36,7 +36,7 @@ pub fn contract() -> Value {
             },
             {
                 "name": "scan",
-                "description": "Find and size developer caches without changing anything. Also runs when no command is given outside an interactive terminal.",
+                "description": "Find and size developer caches without changing anything. The JSON envelope splits total_bytes into cleanable_bytes, protected_bytes (recent or of unknown age) and scan_only_bytes, and warnings lists what could not be checked. Also runs when no command is given outside an interactive terminal.",
                 "effects": "read_only",
                 "mutating": false,
                 "cardinality": "unbounded",

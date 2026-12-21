@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,12 @@ impl CacheCandidate {
         self.label
             .clone()
             .unwrap_or_else(|| self.path.display().to_string())
+    }
+
+    /// Whether routine cleaning leaves the cache alone because it was used in
+    /// the last `protect_days` days, or because its age is unknown.
+    fn is_protected_for(&self, protect_days: u64) -> bool {
+        self.protection_note.is_none() && self.age_days.is_none_or(|days| days < protect_days)
     }
 }
 
@@ -305,6 +311,92 @@ impl ScanReport {
     }
 }
 
+/// Apparent size of a set of caches, split by what routine cleaning does with
+/// them. The three parts add up to the size of the outermost caches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Breakdown {
+    pub cleanable_bytes: u64,
+    /// Cleanable, but used recently or of unknown age.
+    pub protected_bytes: u64,
+    pub scan_only_bytes: u64,
+}
+
+impl Breakdown {
+    pub fn total_bytes(&self) -> u64 {
+        self.cleanable_bytes
+            .saturating_add(self.protected_bytes)
+            .saturating_add(self.scan_only_bytes)
+    }
+
+    fn part(&mut self, class: CleaningClass) -> &mut u64 {
+        match class {
+            CleaningClass::Cleanable => &mut self.cleanable_bytes,
+            CleaningClass::Protected => &mut self.protected_bytes,
+            CleaningClass::ScanOnly => &mut self.scan_only_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CleaningClass {
+    Cleanable,
+    Protected,
+    ScanOnly,
+}
+
+/// Split the size of `candidates` into what can be cleaned now, what age
+/// protects for `protect_days`, and what is scan-only.
+///
+/// A cache inside another listed cache is part of the outer one's size. It
+/// goes when a cleanable outer cache goes; when only the inner one can be
+/// cleaned, its size moves from the outer cache's part to the cleanable part.
+pub fn breakdown<'a, I>(candidates: I, protect_days: u64) -> Breakdown
+where
+    I: IntoIterator<Item = &'a CacheCandidate>,
+{
+    let mut candidates: Vec<&CacheCandidate> = candidates.into_iter().collect();
+    // An outer path is a prefix of the inner one, so it sorts first.
+    candidates.sort_by(|left, right| left.path.cmp(&right.path));
+    let mut result = Breakdown::default();
+    // Each listed path's class, and what is left of the outermost cache it
+    // belongs to.
+    let mut placed: HashMap<&Path, (CleaningClass, usize)> = HashMap::new();
+    let mut remaining: Vec<u64> = Vec::new();
+    for candidate in candidates {
+        let class = if !candidate.cleanable {
+            CleaningClass::ScanOnly
+        } else if candidate.is_protected_for(protect_days) {
+            CleaningClass::Protected
+        } else {
+            CleaningClass::Cleanable
+        };
+        let outer = candidate
+            .path
+            .ancestors()
+            .skip(1)
+            .find_map(|ancestor| placed.get(ancestor).copied());
+        let place = match outer {
+            None => {
+                *result.part(class) += candidate.bytes;
+                remaining.push(candidate.bytes);
+                (class, remaining.len() - 1)
+            }
+            Some((outer_class, outermost))
+                if class == CleaningClass::Cleanable && outer_class != class =>
+            {
+                let moved = candidate.bytes.min(remaining[outermost]);
+                remaining[outermost] -= moved;
+                *result.part(outer_class) -= moved;
+                result.cleanable_bytes += moved;
+                (class, outermost)
+            }
+            Some(outer) => outer,
+        };
+        placed.insert(&candidate.path, place);
+    }
+    result
+}
+
 /// The candidates that do not lie inside another of the given candidates.
 ///
 /// A cache can contain another listed cache, such as Cargo's incremental
@@ -420,4 +512,110 @@ impl CleanReport {
 pub struct SkippedPath {
     pub path: PathBuf,
     pub reason: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cache(path: &str, bytes: u64, age_days: Option<u64>, cleanable: bool) -> CacheCandidate {
+        CacheCandidate {
+            kind: "cargo-target".to_owned(),
+            ecosystem: "rust".to_owned(),
+            scope: CacheScope::Project,
+            path: PathBuf::from(path),
+            label: None,
+            bytes,
+            allocated_bytes: bytes,
+            modified_unix: None,
+            age_days,
+            protected: false,
+            protection_note: None,
+            network_restore: false,
+            cleanable,
+            anchor: PathBuf::from("/"),
+            identity: FileIdentity {
+                #[cfg(unix)]
+                device: 0,
+                #[cfg(unix)]
+                inode: 0,
+                #[cfg(not(unix))]
+                modified_unix: None,
+            },
+            tree_fingerprint: TreeFingerprint {
+                bytes,
+                allocated_bytes: bytes,
+                entries: 0,
+                latest_modified_nanos: None,
+            },
+        }
+    }
+
+    fn split(candidates: Vec<CacheCandidate>) -> (u64, u64, u64) {
+        let parts = breakdown(&candidates, 7);
+        let report = ScanReport {
+            candidates,
+            warnings: Vec::new(),
+        };
+        assert_eq!(parts.total_bytes(), report.total_bytes());
+        (
+            parts.cleanable_bytes,
+            parts.protected_bytes,
+            parts.scan_only_bytes,
+        )
+    }
+
+    #[test]
+    fn a_breakdown_separates_old_recent_and_scan_only_caches() {
+        assert_eq!(
+            split(vec![
+                cache("/a", 1, Some(7), true),
+                cache("/b", 10, Some(6), true),
+                cache("/c", 100, None, true),
+                cache("/d", 1000, Some(400), false),
+            ]),
+            (1, 110, 1000)
+        );
+    }
+
+    #[test]
+    fn a_breakdown_counts_a_nested_cache_where_cleaning_would_take_it() {
+        let mut incremental = cache("/p/target/debug/incremental", 30, Some(0), true);
+        incremental.protection_note = Some("the next build recreates it".to_owned());
+
+        assert_eq!(
+            split(vec![
+                incremental.clone(),
+                cache("/p/target", 100, Some(0), true)
+            ]),
+            (30, 70, 0),
+            "a cleanable cache inside a protected one can be cleaned by itself"
+        );
+        assert_eq!(
+            split(vec![
+                cache("/p/target", 100, Some(30), true),
+                incremental.clone(),
+                cache("/p/target/debug", 40, Some(0), true),
+            ]),
+            (100, 0, 0),
+            "everything inside a cleanable cache goes with it"
+        );
+        assert_eq!(
+            split(vec![
+                cache("/p/target", 100, Some(0), false),
+                cache("/p/target/debug", 40, Some(0), true),
+                incremental,
+            ]),
+            (30, 0, 70)
+        );
+        assert_eq!(
+            split(vec![
+                cache("/p", 20, Some(0), true),
+                cache("/p/a", 15, Some(30), true),
+                cache("/p/b", 15, Some(30), true),
+            ]),
+            (20, 0, 0),
+            "sizes that changed between measurements never go below zero"
+        );
+    }
 }
