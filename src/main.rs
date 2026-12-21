@@ -8,10 +8,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use cacheferret::{
-    Breakdown, CacheCandidate, CleanReport, DiscoveryOptions, Error, NativeCleanReport,
-    NativeDiagnostic, NativeReport, NativeResource, OutputFormat, ScopeFilter, breakdown,
-    clean_candidates, default_roots, discover, format_bytes, format_signed_bytes, inspect_docker,
-    outermost, preview_docker_build_cache, preview_unused_docker_images, prune_docker_build_cache,
+    Breakdown, CacheCandidate, CleanReport, DiscoveryOptions, Error, ExclusiveBytes,
+    NativeCleanReport, NativeDiagnostic, NativeReport, NativeResource, OutputFormat, ScopeFilter,
+    breakdown, clean_candidates, default_roots, discover, exclusive_bytes, format_bytes,
+    format_minimum_bytes, format_signed_bytes, inspect_docker, outermost,
+    preview_docker_build_cache, preview_unused_docker_images, prune_docker_build_cache,
     remove_unused_docker_images, schema, unique_image_bytes,
 };
 use clap::error::ErrorKind as ClapErrorKind;
@@ -529,6 +530,7 @@ fn run_scan(args: ScanArgs, format: OutputFormat) -> Result<String, Error> {
     let total = report.candidates.len();
     let total_bytes = report.total_bytes();
     let total_allocated_bytes = report.total_allocated_bytes();
+    let total_exclusive = report.total_exclusive();
     let parts = breakdown(&report.candidates, args.protect_days);
     let end = args.offset.saturating_add(args.limit).min(total);
     let page = if args.offset >= total {
@@ -548,6 +550,8 @@ fn run_scan(args: ScanArgs, format: OutputFormat) -> Result<String, Error> {
                 "total": total,
                 "total_bytes": total_bytes,
                 "total_allocated_bytes": total_allocated_bytes,
+                "total_exclusive_bytes": total_exclusive.bytes,
+                "exclusive_unknown": total_exclusive.unknown,
                 "cleanable_bytes": parts.cleanable_bytes,
                 "protected_bytes": parts.protected_bytes,
                 "scan_only_bytes": parts.scan_only_bytes,
@@ -564,6 +568,7 @@ fn run_scan(args: ScanArgs, format: OutputFormat) -> Result<String, Error> {
             total,
             parts,
             total_allocated_bytes,
+            total_exclusive,
             end < total,
             &report.warnings,
         ),
@@ -727,12 +732,13 @@ fn confirmation_text(candidates: &[CacheCandidate]) -> String {
         .iter()
         .filter(|candidate| candidate.network_restore)
         .count();
-    let mut text = "APPARENT\tALLOCATED\tRESTORE\tKIND\tPATH\n".to_owned();
+    let mut text = "APPARENT\tALLOCATED\tFREES\tRESTORE\tKIND\tPATH\n".to_owned();
     for candidate in &candidates {
         text.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\n",
             format_bytes(candidate.bytes),
             format_bytes(candidate.allocated_bytes),
+            frees_column(candidate.exclusive_bytes),
             if candidate.network_restore {
                 "network"
             } else {
@@ -743,13 +749,24 @@ fn confirmation_text(candidates: &[CacheCandidate]) -> String {
         ));
     }
     text.push_str(&format!(
-        "Clean {} cache directories ({} apparent, {} allocated)? {} require downloads to restore. [y/N] ",
+        "Clean {} cache directories ({} apparent, {} allocated{})? {} require downloads to restore. [y/N] ",
         candidates.len(),
         format_bytes(bytes),
         format_bytes(allocated_bytes),
+        exclusive_bytes(candidates.iter().copied())
+            .describe()
+            .map_or_else(String::new, |frees| format!(", {frees}")),
         downloads
     ));
     text
+}
+
+/// The least that deleting a cache frees, `?` when that is unknown.
+fn frees_column(exclusive_bytes: Option<u64>) -> String {
+    exclusive_bytes.map_or_else(
+        || "?".to_owned(),
+        |bytes| format!(">={}", format_minimum_bytes(bytes)),
+    )
 }
 
 fn render_scan_text(
@@ -757,6 +774,7 @@ fn render_scan_text(
     total: usize,
     parts: Breakdown,
     total_allocated_bytes: u64,
+    total_exclusive: ExclusiveBytes,
     truncated: bool,
     warnings: &[String],
 ) -> String {
@@ -774,12 +792,16 @@ fn render_scan_text(
             format_bytes(parts.scan_only_bytes),
         ),
     ];
-    lines.push("APPARENT\tALLOCATED\tAGE\tSCOPE\tKIND\tPATH".to_owned());
+    if let Some(frees) = total_exclusive.describe() {
+        lines.push(format!("Deleting all of it {frees}"));
+    }
+    lines.push("APPARENT\tALLOCATED\tFREES\tAGE\tSCOPE\tKIND\tPATH".to_owned());
     lines.extend(page.iter().map(|candidate| {
         format!(
-            "{}\t{}\t{}\t{:?}\t{}\t{}{}",
+            "{}\t{}\t{}\t{}\t{:?}\t{}\t{}{}",
             format_bytes(candidate.bytes),
             format_bytes(candidate.allocated_bytes),
+            frees_column(candidate.exclusive_bytes),
             candidate
                 .age_days
                 .map_or_else(|| "?".to_owned(), |days| format!("{days}d")),
@@ -1005,6 +1027,11 @@ fn render_clean(report: &CleanReport, format: OutputFormat, fields: &[String]) -
                     String::new()
                 }
             );
+            if report.dry_run
+                && let Some(bytes) = report.exclusive_bytes_selected
+            {
+                summary.push_str(&format!("; frees at least {}", format_minimum_bytes(bytes)));
+            }
             if !report.deferred_paths.is_empty() {
                 summary.push_str(&format!(
                     "; {} removal(s) accepted but not finished by the owning tool, their size is not counted as freed",
@@ -1045,13 +1072,14 @@ fn render_clean(report: &CleanReport, format: OutputFormat, fields: &[String]) -
             }
             let mut lines = vec![
                 summary,
-                "APPARENT\tALLOCATED\tRESTORE\tKIND\tPATH".to_owned(),
+                "APPARENT\tALLOCATED\tFREES\tRESTORE\tKIND\tPATH".to_owned(),
             ];
             lines.extend(report.selected_targets.iter().map(|target| {
                 format!(
-                    "{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}",
                     format_bytes(target.bytes),
                     format_bytes(target.allocated_bytes),
+                    frees_column(target.exclusive_bytes),
                     if target.network_restore {
                         "network"
                     } else {
@@ -1069,7 +1097,7 @@ fn render_clean(report: &CleanReport, format: OutputFormat, fields: &[String]) -
     }
 }
 
-const CANDIDATE_FIELDS: [&str; 14] = [
+const CANDIDATE_FIELDS: [&str; 15] = [
     "kind",
     "ecosystem",
     "scope",
@@ -1077,6 +1105,7 @@ const CANDIDATE_FIELDS: [&str; 14] = [
     "label",
     "bytes",
     "allocated_bytes",
+    "exclusive_bytes",
     "modified_unix",
     "age_days",
     "protected",
@@ -1124,7 +1153,7 @@ const NATIVE_CLEAN_FIELDS: [&str; 14] = [
     "diagnostics",
 ];
 
-const CLEAN_FIELDS: [&str; 20] = [
+const CLEAN_FIELDS: [&str; 21] = [
     "changed",
     "dry_run",
     "confirmed",
@@ -1137,6 +1166,7 @@ const CLEAN_FIELDS: [&str; 20] = [
     "bytes_selected",
     "apparent_bytes_selected",
     "allocated_bytes_selected",
+    "exclusive_bytes_selected",
     "bytes_reclaimed_estimate",
     "apparent_bytes_removed",
     "allocated_bytes_removed_estimate",

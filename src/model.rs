@@ -77,6 +77,10 @@ pub struct CacheCandidate {
     /// Filesystem blocks attributed to this tree. Shared clone blocks may make
     /// this larger than the space a deletion can actually reclaim.
     pub allocated_bytes: u64,
+    /// The allocated blocks that nothing outside this tree shares through
+    /// clones, snapshots or hard links, so deleting it frees at least these.
+    /// `None` when the filesystem or the owning tool does not tell.
+    pub exclusive_bytes: Option<u64>,
     pub modified_unix: Option<u64>,
     pub age_days: Option<u64>,
     pub protected: bool,
@@ -317,6 +321,49 @@ impl ScanReport {
             .map(|candidate| candidate.allocated_bytes)
             .sum()
     }
+
+    /// What deleting every listed cache frees at the least.
+    pub fn total_exclusive(&self) -> ExclusiveBytes {
+        exclusive_bytes(outermost(&self.candidates))
+    }
+}
+
+/// Sum of the exclusive sizes of a set of caches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExclusiveBytes {
+    /// `None` when caches were given but none of them has a known size.
+    pub bytes: Option<u64>,
+    /// How many caches the sum leaves out because their size is unknown.
+    pub unknown: usize,
+}
+
+impl ExclusiveBytes {
+    /// What a deletion is sure to free, when anything is known about it.
+    pub fn describe(&self) -> Option<String> {
+        self.bytes
+            .map(|bytes| format!("frees at least {}", crate::format_minimum_bytes(bytes)))
+    }
+}
+
+/// Add up what only these caches occupy. None of them may lie inside another.
+pub fn exclusive_bytes<'a>(
+    candidates: impl IntoIterator<Item = &'a CacheCandidate>,
+) -> ExclusiveBytes {
+    let mut known = 0;
+    let mut unknown = 0;
+    let mut bytes = 0_u64;
+    for candidate in candidates {
+        if let Some(exclusive) = candidate.exclusive_bytes {
+            known += 1;
+            bytes = bytes.saturating_add(exclusive);
+        } else {
+            unknown += 1;
+        }
+    }
+    ExclusiveBytes {
+        bytes: (known > 0 || unknown == 0).then_some(bytes),
+        unknown,
+    }
 }
 
 /// Apparent size of a set of caches, split by what routine cleaning does with
@@ -458,6 +505,9 @@ pub struct CleanReport {
     pub bytes_selected: u64,
     pub apparent_bytes_selected: u64,
     pub allocated_bytes_selected: u64,
+    /// What removing the selected caches frees at the least, leaving out those
+    /// of unknown exclusive size. `None` when that is unknown for all of them.
+    pub exclusive_bytes_selected: Option<u64>,
     /// Legacy alias for `apparent_bytes_removed`.
     pub bytes_reclaimed_estimate: u64,
     pub apparent_bytes_removed: u64,
@@ -481,6 +531,7 @@ pub struct CleanTarget {
     pub label: Option<String>,
     pub bytes: u64,
     pub allocated_bytes: u64,
+    pub exclusive_bytes: Option<u64>,
     pub network_restore: bool,
 }
 
@@ -492,6 +543,7 @@ impl From<&CacheCandidate> for CleanTarget {
             label: candidate.label.clone(),
             bytes: candidate.bytes,
             allocated_bytes: candidate.allocated_bytes,
+            exclusive_bytes: candidate.exclusive_bytes,
             network_restore: candidate.network_restore,
         }
     }
@@ -535,6 +587,7 @@ mod tests {
             label: None,
             bytes,
             allocated_bytes: bytes,
+            exclusive_bytes: Some(bytes),
             modified_unix: None,
             age_days,
             protected: false,
@@ -573,6 +626,33 @@ mod tests {
             parts.protected_bytes,
             parts.scan_only_bytes,
         )
+    }
+
+    #[test]
+    fn an_unknown_exclusive_size_is_counted_and_never_taken_for_zero() {
+        let known = cache("/a", 5, None, true);
+        let unknown = CacheCandidate {
+            exclusive_bytes: None,
+            ..cache("/b", 7, None, true)
+        };
+        let sum = |candidates: &[&CacheCandidate]| {
+            let sum = exclusive_bytes(candidates.iter().copied());
+            (sum.bytes, sum.unknown)
+        };
+
+        assert_eq!(sum(&[]), (Some(0), 0));
+        assert_eq!(sum(&[&known, &unknown, &known]), (Some(10), 1));
+        assert_eq!(sum(&[&unknown]), (None, 1));
+        assert_eq!(exclusive_bytes([&unknown]).describe(), None);
+        assert_eq!(
+            exclusive_bytes([&known]).describe().as_deref(),
+            Some("frees at least 5 B")
+        );
+        let almost_two = cache("/c", 2 * 1024 * 1024 - 1, None, true);
+        assert_eq!(
+            exclusive_bytes([&almost_two]).describe().as_deref(),
+            Some("frees at least 1.9 MiB")
+        );
     }
 
     #[test]

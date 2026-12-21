@@ -7,13 +7,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use rayon::{Scope, ScopeFifo};
-use walkdir::WalkDir;
 
 use crate::catalog::{
     CACHEDIR_TAG, GlobalPath, ProjectKind, global_paths, identify_named_cache,
     identify_project_cache, identify_tagged_cache,
 };
-use crate::model::{FileIdentity, TreeFingerprint};
+use crate::measure::{self, measure_tree};
+use crate::model::FileIdentity;
 use crate::native::Planned;
 use crate::rustup::{PinCoverage, ProjectPins};
 use crate::{
@@ -69,6 +69,7 @@ where
 {
     validate_kinds(&options.kinds)?;
     let roots = canonical_project_roots(options)?;
+    measure::start_scan();
     let wanted: HashSet<&str> = options.kinds.iter().map(String::as_str).collect();
     let wants_kind = |kind: &str| wanted.is_empty() || wanted.contains(kind);
     let includes_global = options.scope.includes(CacheScope::Global);
@@ -556,6 +557,7 @@ fn measure_candidate(raw: RawCandidate, protect_days: u64, now: u64) -> Option<C
         label: raw.label,
         bytes: measurement.bytes,
         allocated_bytes: measurement.allocated_bytes,
+        exclusive_bytes: measurement.exclusive_bytes,
         modified_unix,
         age_days,
         protected,
@@ -568,74 +570,6 @@ fn measure_candidate(raw: RawCandidate, protect_days: u64, now: u64) -> Option<C
         identity,
         tree_fingerprint: measurement.fingerprint,
     })
-}
-
-pub(crate) struct TreeMeasurement {
-    pub bytes: u64,
-    pub allocated_bytes: u64,
-    pub modified_unix: Option<u64>,
-    pub fingerprint: TreeFingerprint,
-}
-
-pub(crate) fn measure_tree(root: &Path) -> TreeMeasurement {
-    let mut bytes = 0_u64;
-    let mut allocated_bytes = 0_u64;
-    let mut entries = 0_u64;
-    let mut latest_modified_nanos = None;
-    #[cfg(unix)]
-    let mut seen_files = HashSet::new();
-    for entry in WalkDir::new(root).follow_links(false).into_iter().flatten() {
-        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
-        if metadata.file_type().is_symlink() {
-            continue;
-        }
-        entries = entries.saturating_add(1);
-        if metadata.is_file() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if seen_files.insert((metadata.dev(), metadata.ino())) {
-                    bytes = bytes.saturating_add(metadata.len());
-                    allocated_bytes =
-                        allocated_bytes.saturating_add(metadata.blocks().saturating_mul(512));
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                bytes = bytes.saturating_add(metadata.len());
-                allocated_bytes = allocated_bytes.saturating_add(metadata.len());
-            }
-        } else if metadata.is_dir() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                allocated_bytes =
-                    allocated_bytes.saturating_add(metadata.blocks().saturating_mul(512));
-            }
-        }
-        if let Ok(modified) = metadata.modified()
-            && let Ok(since_epoch) = modified.duration_since(UNIX_EPOCH)
-        {
-            latest_modified_nanos = Some(
-                latest_modified_nanos.map_or(since_epoch.as_nanos(), |old: u128| {
-                    old.max(since_epoch.as_nanos())
-                }),
-            );
-        }
-    }
-    TreeMeasurement {
-        bytes,
-        allocated_bytes,
-        modified_unix: latest_modified_nanos.map(|nanos| (nanos / 1_000_000_000) as u64),
-        fingerprint: TreeFingerprint {
-            bytes,
-            allocated_bytes,
-            entries,
-            latest_modified_nanos,
-        },
-    }
 }
 
 /// Revalidate and remeasure a candidate against the current filesystem state.
@@ -665,6 +599,7 @@ pub fn refresh_candidate(
     let mut refreshed = candidate.clone();
     refreshed.bytes = bytes;
     refreshed.allocated_bytes = measurement.allocated_bytes;
+    refreshed.exclusive_bytes = measurement.exclusive_bytes;
     refreshed.modified_unix = modified_unix;
     refreshed.age_days = age_days;
     (refreshed.protected, refreshed.protection_note) =
@@ -1415,6 +1350,7 @@ mod tests {
             label: None,
             bytes: measurement.bytes,
             allocated_bytes: measurement.allocated_bytes,
+            exclusive_bytes: measurement.exclusive_bytes,
             modified_unix: measurement.modified_unix,
             age_days: Some(0),
             protected: true,

@@ -123,12 +123,16 @@ scan.
 
 ### Storage accounting
 
-The TUI, text, and JSON interfaces distinguish three concepts:
+The TUI, text, and JSON interfaces distinguish four concepts:
 
 - Apparent bytes are logical file lengths, with hard links counted once.
 - Allocated bytes are filesystem blocks attributed to the tree. They are not
   guaranteed reclaimable space because filesystems such as APFS may share
   cloned extents.
+- Exclusive bytes are the allocated blocks that nothing outside the tree shares
+  through clones, snapshots, or hard links. Deleting the tree frees at least
+  these. Where the filesystem or the owning tool does not tell, or part of the
+  tree cannot be read, the value is unknown, never zero.
 - Observed free-space change is sampled around a real deletion. It remains a
   per-filesystem net measurement because concurrent activity, snapshots,
   compression, and delayed reclamation can affect it.
@@ -138,7 +142,7 @@ container.
 
 Native providers report their own total usage and potentially reclaimable
 bytes. Those values remain a separate accounting layer and must not be folded
-into filesystem apparent, allocated, or observed-free-space totals.
+into filesystem apparent, allocated, exclusive, or observed-free-space totals.
 
 ### Deletion and proportional confirmation
 

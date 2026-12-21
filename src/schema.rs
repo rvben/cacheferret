@@ -36,7 +36,7 @@ pub fn contract() -> Value {
             },
             {
                 "name": "scan",
-                "description": "Find and size developer caches without changing anything. The JSON envelope splits total_bytes into cleanable_bytes, protected_bytes (recent or of unknown age) and scan_only_bytes, and warnings lists what could not be checked. Also runs when no command is given outside an interactive terminal.",
+                "description": "Find and size developer caches without changing anything. The JSON envelope splits total_bytes into cleanable_bytes, protected_bytes (recent or of unknown age) and scan_only_bytes. total_exclusive_bytes is what deleting every item frees at the least, leaving out the exclusive_unknown items for which that is not known (null when it is known for none). Totals and exclusive_unknown count an item that lies inside another listed one as part of that one; warnings lists what could not be checked. Also runs when no command is given outside an interactive terminal.",
                 "effects": "read_only",
                 "mutating": false,
                 "cardinality": "unbounded",
@@ -106,6 +106,7 @@ pub fn contract() -> Value {
                     {"name": "bytes_selected", "type": "integer"},
                     {"name": "apparent_bytes_selected", "type": "integer"},
                     {"name": "allocated_bytes_selected", "type": "integer"},
+                    {"name": "exclusive_bytes_selected", "type": "integer", "nullable": true, "description": "What removing the selection frees at the least. Leaves out targets of unknown exclusive size, and is null when it is unknown for all of them."},
                     {"name": "bytes_reclaimed_estimate", "type": "integer"},
                     {"name": "apparent_bytes_removed", "type": "integer"},
                     {"name": "allocated_bytes_removed_estimate", "type": "integer"},
@@ -133,6 +134,7 @@ pub fn contract() -> Value {
                                 {"name": "label", "type": "string", "nullable": true},
                                 {"name": "bytes", "type": "integer"},
                                 {"name": "allocated_bytes", "type": "integer"},
+                                {"name": "exclusive_bytes", "type": "integer", "nullable": true},
                                 {"name": "network_restore", "type": "boolean"}
                             ]
                         }
@@ -364,6 +366,7 @@ fn candidate_fields() -> Vec<Value> {
         json!({"name": "label", "type": "string", "nullable": true, "description": "Human-readable name for entries whose path alone does not identify them, such as a simulator device or runtime."}),
         json!({"name": "bytes", "type": "integer"}),
         json!({"name": "allocated_bytes", "type": "integer"}),
+        json!({"name": "exclusive_bytes", "type": "integer", "nullable": true, "description": "Allocated bytes that nothing outside the entry shares through clones, snapshots or hard links, so removing it frees at least these. Null when the filesystem or the owning tool does not tell, or when part of the entry cannot be read."}),
         json!({"name": "modified_unix", "type": "integer", "nullable": true}),
         json!({"name": "age_days", "type": "integer", "nullable": true}),
         json!({"name": "protected", "type": "boolean"}),

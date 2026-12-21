@@ -2527,6 +2527,56 @@ fn web_build_caches_need_their_project_file() {
 
 #[test]
 #[cfg(unix)]
+fn a_cache_that_shares_its_files_says_how_little_it_frees() {
+    let home = tempfile::tempdir().unwrap();
+    write_all(home.path(), &["app/package.json", "store/file"]);
+    let modules = home.path().join("app/node_modules");
+    fs::create_dir(&modules).unwrap();
+    let store = home.path().join("store/file");
+    fs::write(&store, vec![1_u8; 4 * 1024 * 1024]).unwrap();
+    fs::File::open(&store).unwrap().sync_all().unwrap();
+    fs::hard_link(&store, modules.join("linked")).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(BIN)
+            .args(args)
+            .args(["--scope", "project", "--protect-days", "0", "--root"])
+            .arg(home.path())
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let scan: serde_json::Value = serde_json::from_str(&run(&["scan"])).unwrap();
+    let item = &scan["items"][0];
+    assert!(item["allocated_bytes"].as_u64().unwrap() >= 4 * 1024 * 1024);
+    assert_eq!(scan["total_exclusive_bytes"], item["exclusive_bytes"]);
+    let plan: serde_json::Value = serde_json::from_str(&run(&["clean", "--dry-run"])).unwrap();
+    assert_eq!(plan["exclusive_bytes_selected"], item["exclusive_bytes"]);
+    assert_eq!(
+        plan["selected_targets"][0]["exclusive_bytes"],
+        item["exclusive_bytes"]
+    );
+    let text = run(&["--output", "text", "scan"]);
+    let plan = run(&["--output", "text", "clean", "--dry-run"]);
+
+    if let Some(exclusive) = item["exclusive_bytes"].as_u64() {
+        // Only the directory itself, which takes a block on some filesystems.
+        assert!(exclusive < 128 * 1024, "{scan}");
+        assert_eq!(scan["exclusive_unknown"], 0);
+        assert!(text.contains("Deleting all of it frees at least"), "{text}");
+        assert!(plan.contains("; frees at least"), "{plan}");
+    } else {
+        assert_ne!(std::env::consts::OS, "macos", "APFS always tells");
+        assert_eq!(scan["exclusive_unknown"], 1);
+        assert!(!text.contains("frees at least"), "{text}");
+        assert!(text.contains("\t?\t"), "{text}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
 fn caches_below_a_linked_tool_directory_are_left_alone() {
     let home = tempfile::tempdir().unwrap();
     write_all(

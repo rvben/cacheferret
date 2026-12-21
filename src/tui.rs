@@ -13,8 +13,8 @@ use cacheferret::{
     Breakdown, CacheCandidate, CacheScope, CleanReport, DiscoveredCache, DiscoveryEvent,
     DiscoveryOptions, Error, NativeCleanReport, NativeDiagnostic, NativeReport, NativeResource,
     ScanReport, ScopeFilter, breakdown, clean_candidates, discover_with_progress_prioritized,
-    format_bytes, format_signed_bytes, inspect_docker, outermost, preview_docker_build_cache,
-    prune_docker_build_cache,
+    exclusive_bytes, format_bytes, format_signed_bytes, inspect_docker, outermost,
+    preview_docker_build_cache, prune_docker_build_cache,
 };
 use crossterm::cursor;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -2367,9 +2367,13 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App) {
         labeled(
             "Allocated",
             format!(
-                "{}  {}  shared or cloned blocks may remain",
+                "{}  {}  {}",
                 format_bytes(candidate.allocated_bytes),
-                app.ui.separator().trim()
+                app.ui.separator().trim(),
+                exclusive_bytes([candidate]).describe().map_or_else(
+                    || "shared or cloned blocks may remain".to_owned(),
+                    |frees| format!("deleting {frees}")
+                )
             ),
             palette,
         ),
@@ -2417,7 +2421,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App) {
 fn candidate_description(kind: &str) -> Option<&'static str> {
     match kind {
         "macos-chrome-signing-clones" => {
-            Some("APFS Chrome clones; shown size can exceed unique disk blocks")
+            Some("APFS clones of the installed app; they share most of their disk blocks")
         }
         "macos-temporary-build-cache" => Some("recognized rebuildable output under /private/tmp"),
         "macos-temporary-workspace" => {
@@ -2813,10 +2817,15 @@ fn render_confirmation(frame: &mut Frame, area: Rect, app: &App) {
                         )
                     } else {
                         format!(
-                            "{} apparent  {}  {} allocated",
+                            "{} apparent  {}  {}",
                             format_bytes(bytes),
                             app.ui.separator().trim(),
-                            format_bytes(allocated_bytes)
+                            exclusive_bytes(targets.iter().copied())
+                                .describe()
+                                .unwrap_or_else(|| format!(
+                                    "{} allocated",
+                                    format_bytes(allocated_bytes)
+                                ))
                         )
                     },
                     Style::default()
@@ -4430,6 +4439,8 @@ mod tests {
         inner.path = inner.path.join("debug/incremental");
         inner.bytes = 2 * 1024 * 1024;
         inner.allocated_bytes = 2 * 1024 * 1024;
+        app.candidates[0].exclusive_bytes = Some(3 * 1024 * 1024);
+        inner.exclusive_bytes = Some(1024 * 1024);
         app.candidates.push(inner);
         app.rebuild_visible();
 
@@ -4439,6 +4450,10 @@ mod tests {
 
         app.pending_delete = app.selected_candidates();
         app.phase = Phase::Confirming;
+        let modal = render_text(&mut app, 140, 40);
+        assert!(modal.contains("frees at least 3.0 MiB"), "{modal}");
+
+        app.pending_delete[0].exclusive_bytes = None;
         let modal = render_text(&mut app, 140, 40);
         assert!(modal.contains("6.0 MiB allocated"), "{modal}");
         assert!(!modal.contains("8.0 MiB"), "{modal}");

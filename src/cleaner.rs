@@ -8,7 +8,7 @@ use walkdir::WalkDir;
 use crate::model::{FilesystemSpaceDelta, SkippedPath};
 use crate::native::{self, Removal};
 use crate::scanner::revalidate_for_delete;
-use crate::{CacheCandidate, CleanReport, outermost};
+use crate::{CacheCandidate, CleanReport, exclusive_bytes, outermost};
 
 /// Revalidate and remove a batch of candidates.
 ///
@@ -55,6 +55,7 @@ where
         .iter()
         .map(|candidate| candidate.allocated_bytes)
         .sum();
+    let exclusive_bytes_selected = exclusive_bytes(candidates.iter().copied()).bytes;
     if dry_run {
         return CleanReport {
             changed: false,
@@ -72,6 +73,7 @@ where
             bytes_selected,
             apparent_bytes_selected: bytes_selected,
             allocated_bytes_selected,
+            exclusive_bytes_selected,
             bytes_reclaimed_estimate: 0,
             apparent_bytes_removed: 0,
             allocated_bytes_removed_estimate: 0,
@@ -176,6 +178,7 @@ where
         bytes_selected,
         apparent_bytes_selected: bytes_selected,
         allocated_bytes_selected,
+        exclusive_bytes_selected,
         bytes_reclaimed_estimate: reclaimed,
         apparent_bytes_removed: reclaimed,
         allocated_bytes_removed_estimate: allocated_removed,

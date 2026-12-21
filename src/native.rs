@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::measure::measure_tree;
 use crate::model::{FileIdentity, TreeFingerprint};
 use crate::process::{self, RunError};
-use crate::scanner::{identity, measure_tree};
+use crate::scanner::identity;
 use crate::{CacheCandidate, CacheScope, DiscoveredCache, rustup, simulator};
 
 /// How the last-use time of a measured tree is derived.
@@ -169,49 +170,52 @@ pub(crate) fn discovered(planned: &Planned) -> DiscoveredCache {
 /// Turn a planned entry into a candidate, or `None` when it is gone, is not a
 /// real directory where one is expected, or holds too little to list.
 pub(crate) fn measure(planned: Planned, protect_days: u64, now: u64) -> Option<CacheCandidate> {
-    let (bytes, allocated_bytes, last_used_unix, identity, fingerprint) = match planned.sizing {
-        Sizing::Tree { age, minimum_bytes } => {
-            let metadata = fs::symlink_metadata(&planned.path).ok()?;
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return None;
-            }
-            let measurement = measure_tree(&planned.path);
-            if measurement.bytes < minimum_bytes {
-                return None;
-            }
-            let last_used = match age {
-                AgeSignal::FileUse => newest_file_use_unix(&planned.path),
-                AgeSignal::DeviceData => {
-                    if !has_installed_apps(&planned.path) {
-                        return None;
-                    }
-                    newest_file_modified_unix(&planned.path.join("data"))
+    let (bytes, allocated_bytes, exclusive_bytes, last_used_unix, identity, fingerprint) =
+        match planned.sizing {
+            Sizing::Tree { age, minimum_bytes } => {
+                let metadata = fs::symlink_metadata(&planned.path).ok()?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return None;
                 }
-            };
-            (
-                measurement.bytes,
-                measurement.allocated_bytes,
-                last_used,
-                identity(&metadata),
-                measurement.fingerprint,
-            )
-        }
-        Sizing::Reported {
-            bytes,
-            last_used_unix,
-        } => (
-            bytes,
-            bytes,
-            last_used_unix,
-            detached_identity(),
-            TreeFingerprint {
+                let measurement = measure_tree(&planned.path);
+                if measurement.bytes < minimum_bytes {
+                    return None;
+                }
+                let last_used = match age {
+                    AgeSignal::FileUse => newest_file_use_unix(&planned.path),
+                    AgeSignal::DeviceData => {
+                        if !has_installed_apps(&planned.path) {
+                            return None;
+                        }
+                        newest_file_modified_unix(&planned.path.join("data"))
+                    }
+                };
+                (
+                    measurement.bytes,
+                    measurement.allocated_bytes,
+                    measurement.exclusive_bytes,
+                    last_used,
+                    identity(&metadata),
+                    measurement.fingerprint,
+                )
+            }
+            Sizing::Reported {
                 bytes,
-                allocated_bytes: bytes,
-                entries: 0,
-                latest_modified_nanos: None,
-            },
-        ),
-    };
+                last_used_unix,
+            } => (
+                bytes,
+                bytes,
+                None,
+                last_used_unix,
+                detached_identity(),
+                TreeFingerprint {
+                    bytes,
+                    allocated_bytes: bytes,
+                    entries: 0,
+                    latest_modified_nanos: None,
+                },
+            ),
+        };
     let age_days = last_used_unix.map(|used| now.saturating_sub(used) / 86_400);
     Some(CacheCandidate {
         kind: planned.kind.to_owned(),
@@ -225,6 +229,7 @@ pub(crate) fn measure(planned: Planned, protect_days: u64, now: u64) -> Option<C
         label: planned.label,
         bytes,
         allocated_bytes,
+        exclusive_bytes,
         modified_unix: last_used_unix,
         age_days,
         protected: planned.unprotected_because.is_none()

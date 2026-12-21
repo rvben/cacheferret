@@ -154,7 +154,7 @@ header and the text output show the same split.
   deletion. Active writers cause cleanup to stop with a conflict.
 - `--dry-run` follows the same discovery and eligibility policy without
   deleting anything, and lists every selected path with its apparent size,
-  allocated-block estimate, and restore requirements.
+  allocated-block estimate, what its removal frees at the least, and restore requirements.
 - Docker storage is inspected through a bounded native command. Only ordinary
   build cache is selectable. Cleanup refreshes the estimate before confirmation
   and again before mutation, then runs exactly `docker builder prune --force`.
@@ -166,27 +166,35 @@ header and the text output show the same split.
   removal is a plain `docker image rm` without `--force`, so Docker itself
   refuses an image that is still referenced. Untagged images are never removed.
 
-CacheFerret reports storage in three deliberately separate layers:
+CacheFerret reports storage in four deliberately separate layers:
 
 - **Apparent bytes** are the logical file lengths, with hard links counted once.
 - **Allocated bytes** are the filesystem blocks attributed to the tree before
   deletion. This is still only an upper-bound estimate on APFS because cloned
   files can share those blocks with files outside the deleted tree.
+- **Exclusive bytes** (`frees at least`) are the allocated blocks that nothing
+  outside the tree uses through an APFS clone, a snapshot, or a hard link. A
+  virtualenv that uv cloned from its cache, or a `node_modules` that pnpm
+  linked from its store, can be large and still free very little. This is a
+  lower bound: two caches that only share blocks with each other free more when
+  both go. It is known on APFS, ext2/3/4 and tmpfs, and is `null` in JSON where
+  the filesystem or the owning tool does not tell, such as on Btrfs and XFS, or
+  where part of the tree cannot be read.
 - **Observed disk-free change** is sampled immediately before and after a real
   cleanup. It is the strongest available answer to “what did this cleanup free?”
   but remains a net filesystem measurement, so concurrent writes, snapshots,
   delayed reclamation, compression, and shared clone blocks can make it differ
   from both size estimates—or even make it negative.
 
-JSON exposes the explicit `apparent_bytes_*`, `allocated_bytes_*`, and
-`filesystem_deltas` fields. Free-space deltas remain per filesystem and are not
+JSON exposes the explicit `apparent_bytes_*`, `allocated_bytes_*`,
+`exclusive_bytes*`, and `filesystem_deltas` fields. Free-space deltas remain per filesystem and are not
 summed across volumes, because APFS volumes may share one underlying storage
 pool. The older `bytes_selected` and `bytes_reclaimed_estimate` fields remain as
 apparent-byte compatibility aliases.
 
 Docker-managed storage is reported separately using Docker's native total and
 reclaimable estimates. These values are not filesystem-path measurements and
-are never folded into apparent, allocated, or observed-free-space totals.
+are never folded into apparent, allocated, exclusive, or observed-free-space totals.
 
 ## Supported caches
 
