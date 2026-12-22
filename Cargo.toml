@@ -7,7 +7,6 @@ description = "Find and safely clean developer caches across macOS and Linux"
 authors = ["Ruben J. Jongejan <ruben.jongejan@gmail.com>"]
 license = "MIT"
 repository = "https://github.com/rvben/cacheferret"
-homepage = "https://github.com/rvben/cacheferret"
 keywords = ["cache", "cleanup", "developer-tools", "disk-space", "cli"]
 categories = ["command-line-utilities"]
 readme = "README.md"

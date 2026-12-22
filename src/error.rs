@@ -14,7 +14,7 @@ pub enum Error {
     #[error("path is not a readable directory: {path}")]
     InvalidPath { path: PathBuf },
 
-    #[error("confirmation is required before cleaning {count} cache directories")]
+    #[error("confirmation is required before cleaning {}", crate::format_count(*count, "cache", "caches"))]
     ConfirmationRequired { count: usize },
 
     #[error("confirmation is required before pruning {provider} {kind}")]

@@ -19,6 +19,16 @@ pub enum CacheScope {
     Global,
 }
 
+impl CacheScope {
+    /// The name used in text, JSON and `--scope`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Global => "global",
+        }
+    }
+}
+
 /// Scope accepted by discovery commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeFilter {
@@ -322,9 +332,17 @@ impl ScanReport {
             .sum()
     }
 
-    /// What deleting every listed cache frees at the least.
+    /// Exclusive size of every listed cache, scan-only ones included, counting
+    /// a cache that lies inside another listed one only once.
     pub fn total_exclusive(&self) -> ExclusiveBytes {
         exclusive_bytes(outermost(&self.candidates))
+    }
+
+    /// Exclusive size of the listed caches that can be deleted, or `None` when
+    /// there are none.
+    pub fn deletable_exclusive(&self) -> Option<ExclusiveBytes> {
+        let deletable = outermost(self.candidates.iter().filter(|cache| cache.cleanable));
+        (!deletable.is_empty()).then(|| exclusive_bytes(deletable))
     }
 }
 

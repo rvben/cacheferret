@@ -36,7 +36,7 @@ pub fn contract() -> Value {
             },
             {
                 "name": "scan",
-                "description": "Find and size developer caches without changing anything. The JSON envelope splits total_bytes into cleanable_bytes, protected_bytes (recent or of unknown age) and scan_only_bytes. total_exclusive_bytes is what deleting every item frees at the least, leaving out the exclusive_unknown items for which that is not known (null when it is known for none). Totals and exclusive_unknown count an item that lies inside another listed one as part of that one; warnings lists what could not be checked. Also runs when no command is given outside an interactive terminal.",
+                "description": "Find and size developer caches without changing anything. The JSON envelope splits total_bytes into cleanable_bytes, protected_bytes (recent or of unknown age) and scan_only_bytes. total_exclusive_bytes adds up exclusive_bytes over every item, scan-only ones included, leaving out the exclusive_unknown items for which it is not known (null when it is known for none). Totals and exclusive_unknown count an item that lies inside another listed one as part of that one; warnings lists what could not be checked. Also runs when no command is given outside an interactive terminal.",
                 "effects": "read_only",
                 "mutating": false,
                 "cardinality": "unbounded",
@@ -216,7 +216,7 @@ pub fn contract() -> Value {
             {"kind": "native_protocol", "exit_code": 8, "retryable": false, "description": "A native provider returned data CacheFerret could not safely interpret."}
         ],
         "extensions": {
-            "homepage": env!("CARGO_PKG_HOMEPAGE"),
+            "homepage": env!("CARGO_PKG_REPOSITORY"),
             "safety": {
                 "follows_symlinks": false,
                 "default_protect_days": 7,
@@ -373,6 +373,6 @@ fn candidate_fields() -> Vec<Value> {
         json!({"name": "protection_note", "type": "string", "nullable": true, "description": "Why the entry is unprotected although its age alone would protect it, such as an incremental compilation cache or a simulator runtime superseded by a newer one."}),
         json!({"name": "network_restore", "type": "boolean"}),
         json!({"name": "cleanable", "type": "boolean"}),
-        json!({"name": "scan_only_reason", "type": "string", "nullable": true, "description": "Why this entry is scan-only although its kind can be cleaned, such as the project file that pins a Rust toolchain."}),
+        json!({"name": "scan_only_reason", "type": "string", "nullable": true, "description": "Why this entry is scan-only although its kind can be cleaned, such as the project file that pins a Rust toolchain or the running device that uses a simulator runtime."}),
     ]
 }

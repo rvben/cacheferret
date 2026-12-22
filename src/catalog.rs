@@ -426,7 +426,7 @@ pub fn catalog() -> Vec<CatalogEntry> {
             "xcode-simulator-runtime",
             "xcode",
             Global,
-            "Installed simulator runtimes that simctl reports as deletable and no booted device uses, removed with simctl",
+            "Installed simulator runtimes that simctl reports as deletable and whose devices are all shut down, removed with simctl",
             true
         ),
         entry!(

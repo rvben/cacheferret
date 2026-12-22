@@ -139,10 +139,10 @@ pub fn prune_docker_build_cache() -> Result<NativeCleanReport, NativeDiagnostic>
     let output = run_docker_command(
         &["builder", "prune", "--force"],
         PRUNE_TIMEOUT,
-        "build-cache prune",
+        "build cache prune",
     )?;
     if !output.status.success() {
-        return Err(command_failure("build-cache prune", &output));
+        return Err(command_failure("build cache prune", &output));
     }
 
     let reported_reclaimed_bytes =

@@ -61,6 +61,11 @@ fn format_scaled(bytes: u64, round: impl Fn(f64) -> f64) -> String {
     }
 }
 
+/// Render a count with its noun, such as `1 cache` or `3 caches`.
+pub fn format_count(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}
+
 /// Render a signed byte delta, including an explicit sign for positive values.
 pub fn format_signed_bytes(bytes: i64) -> String {
     if bytes >= 0 {

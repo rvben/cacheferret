@@ -117,6 +117,25 @@ fn schema_is_clispec_v0_3() {
 }
 
 #[test]
+fn schema_names_the_homepage() {
+    let schema: serde_json::Value = serde_json::from_str(&run(&["schema"]).stdout).unwrap();
+    assert_eq!(
+        schema["extensions"]["homepage"],
+        "https://github.com/rvben/cacheferret"
+    );
+}
+
+#[test]
+fn a_text_catalog_spells_scopes_like_the_scope_option() {
+    let text = run(&["catalog", "--output", "text"]).stdout;
+    assert!(text.lines().count() > 1, "{text}");
+    for line in text.lines().skip(1) {
+        let scope = line.split('\t').nth(2);
+        assert!(matches!(scope, Some("project" | "global")), "{line}");
+    }
+}
+
+#[test]
 fn schema_can_be_narrowed_to_a_command() {
     let out = run(&["schema", "clean"]);
     let value: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
@@ -1259,8 +1278,8 @@ fn rustup_settings_that_are_not_understood_offer_nothing() {
 
 /// Fake `xcrun` serving recorded `simctl` JSON and performing deletions, with
 /// simulator devices whose directories exist on disk. After the first listing
-/// the fake serves `devices-later.json` and `runtimes-later.json` when they exist, so a state
-/// change between scanning and cleaning can be reproduced.
+/// the fake serves `devices-later.json` and `runtimes-later.json` when they
+/// exist, so a state change between scanning and cleaning can be reproduced.
 #[cfg(unix)]
 struct SimctlFixture {
     temp: TempDir,
@@ -1332,12 +1351,25 @@ impl SimctlFixture {
             r#"#!/bin/sh
 printf '%s\n' "$*" >> "$CACHEFERRET_TEST_LOG"
 dir="${0%/*}"
+# With `concurrent` in place, a listing answers only once the other one runs.
+await() {
+  [ -f "$dir/concurrent" ] || return 0
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -f "$dir/$1" ] && return 0
+    /bin/sleep 1
+  done
+  exit 43
+}
 case "$1 $2 $3" in
   "simctl list devices")
+    : > "$dir/devices-started"
+    await runtimes-started
     n=$(/bin/cat "$dir/list-count" 2>/dev/null || echo 0)
     echo $((n + 1)) > "$dir/list-count"
     if [ "$n" -ge 1 ] && [ -f "$dir/devices-later.json" ]; then /bin/cat "$dir/devices-later.json"; else /bin/cat "$dir/devices.json"; fi ;;
   "simctl runtime list")
+    : > "$dir/runtimes-started"
+    await devices-started
     n=$(/bin/cat "$dir/runtime-count" 2>/dev/null || echo 0)
     echo $((n + 1)) > "$dir/runtime-count"
     if [ "$n" -ge 1 ] && [ -f "$dir/runtimes-later.json" ]; then /bin/cat "$dir/runtimes-later.json"; else /bin/cat "$dir/runtimes.json"; fi ;;
@@ -1434,6 +1466,65 @@ fn simulator_devices_are_listed_by_size_with_labels_and_known_ages() {
             .unwrap()
             .ends_with(SimctlFixture::LARGE)
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn one_scan_lists_devices_and_runtimes_once_and_at_the_same_time() {
+    let fixture = SimctlFixture::new();
+    fs::write(fixture.temp.path().join("concurrent"), b"").unwrap();
+    let out = fixture.run(&["scan", "--scope", "global"]);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    let scan: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let kinds: Vec<_> = scan["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["kind"].as_str())
+        .filter(|kind| kind.starts_with("xcode-simulator"))
+        .collect();
+    assert!(kinds.contains(&"xcode-simulator-device"), "{scan}");
+    assert!(kinds.contains(&"xcode-simulator-runtime"), "{scan}");
+    let log = fs::read_to_string(fixture.log()).unwrap();
+    let mut calls: Vec<_> = log.lines().collect();
+    calls.sort_unstable();
+    assert_eq!(
+        calls,
+        ["simctl list devices --json", "simctl runtime list -j"]
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn simulator_storage_that_is_kept_says_why() {
+    let fixture = SimctlFixture::new();
+    fixture.set_devices("devices.json", "Booted");
+    let out = fixture.run(&["scan", "--scope", "global"]);
+    let scan: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    for (id, reason) in [
+        (
+            SimctlFixture::LARGE,
+            Some("the device is booted, not shut down"),
+        ),
+        (
+            "example/ios.dmg",
+            Some("simulator device iPhone 16 Pro is booted and uses it"),
+        ),
+        (
+            "example/locked.dmg",
+            Some("simctl reports it as not deletable"),
+        ),
+        ("example/watch.dmg", None),
+    ] {
+        let item = scan["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["path"].as_str().unwrap().contains(id))
+            .unwrap_or_else(|| panic!("{id} is not listed: {scan}"));
+        assert_eq!(item["scan_only_reason"].as_str(), reason, "{item}");
+        assert_eq!(item["cleanable"], reason.is_none(), "{item}");
+    }
 }
 
 #[test]

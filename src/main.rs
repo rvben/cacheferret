@@ -8,10 +8,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use cacheferret::{
-    Breakdown, CacheCandidate, CleanReport, DiscoveryOptions, Error, ExclusiveBytes,
-    NativeCleanReport, NativeDiagnostic, NativeReport, NativeResource, OutputFormat, ScopeFilter,
+    Breakdown, CacheCandidate, CleanReport, DiscoveryOptions, Error, NativeCleanReport,
+    NativeDiagnostic, NativeReport, NativeResource, OutputFormat, ScanReport, ScopeFilter,
     breakdown, clean_candidates, default_roots, discover, exclusive_bytes, format_bytes,
-    format_minimum_bytes, format_signed_bytes, inspect_docker, outermost,
+    format_count, format_minimum_bytes, format_signed_bytes, inspect_docker, outermost,
     preview_docker_build_cache, preview_unused_docker_images, prune_docker_build_cache,
     remove_unused_docker_images, schema, unique_image_bytes,
 };
@@ -65,7 +65,7 @@ struct TuiArgs {
     #[arg(long = "root", value_name = "PATH")]
     roots: Vec<PathBuf>,
 
-    /// Include project caches, global caches and recognized temporary storage, or both.
+    /// Caches to include: project, global (with recognized temporary storage), or all.
     #[arg(long, value_enum, default_value = "all")]
     scope: CliScope,
 
@@ -105,7 +105,7 @@ struct ScanArgs {
     #[arg(long = "root", value_name = "PATH")]
     roots: Vec<PathBuf>,
 
-    /// Include project caches, global caches and recognized temporary storage, or both.
+    /// Caches to include: project, global (with recognized temporary storage), or all.
     #[arg(long, value_enum, default_value = "all")]
     scope: CliScope,
 
@@ -202,7 +202,7 @@ struct CleanArgs {
     #[arg(long = "root", value_name = "PATH")]
     roots: Vec<PathBuf>,
 
-    /// Clean project caches, global caches and recognized temporary storage, or both.
+    /// Caches to clean: project, global (with recognized temporary storage), or all.
     #[arg(long, value_enum, default_value = "project")]
     scope: CliScope,
 
@@ -420,9 +420,8 @@ fn run_docker_image_clean(args: DockerCleanArgs, format: OutputFormat) -> Result
 /// and the cost of getting them back.
 fn image_plan_lines(images: &[cacheferret::DockerImage], verb: &str) -> Vec<String> {
     let mut lines = vec![format!(
-        "{verb} {} unused Docker image{} · at least {} freed",
-        images.len(),
-        if images.len() == 1 { "" } else { "s" },
+        "{verb} {}; at least {} freed",
+        format_count(images.len(), "unused Docker image", "unused Docker images"),
         format_bytes(unique_image_bytes(images))
     )];
     lines.extend(images.iter().map(|image| {
@@ -528,9 +527,6 @@ fn run_scan(args: ScanArgs, format: OutputFormat) -> Result<String, Error> {
     })?;
 
     let total = report.candidates.len();
-    let total_bytes = report.total_bytes();
-    let total_allocated_bytes = report.total_allocated_bytes();
-    let total_exclusive = report.total_exclusive();
     let parts = breakdown(&report.candidates, args.protect_days);
     let end = args.offset.saturating_add(args.limit).min(total);
     let page = if args.offset >= total {
@@ -541,6 +537,7 @@ fn run_scan(args: ScanArgs, format: OutputFormat) -> Result<String, Error> {
 
     Ok(match format {
         OutputFormat::Json => {
+            let total_exclusive = report.total_exclusive();
             let items: Vec<Value> = page
                 .iter()
                 .map(|candidate| project_fields(candidate, &args.fields))
@@ -548,8 +545,8 @@ fn run_scan(args: ScanArgs, format: OutputFormat) -> Result<String, Error> {
             json!({
                 "items": items,
                 "total": total,
-                "total_bytes": total_bytes,
-                "total_allocated_bytes": total_allocated_bytes,
+                "total_bytes": report.total_bytes(),
+                "total_allocated_bytes": report.total_allocated_bytes(),
                 "total_exclusive_bytes": total_exclusive.bytes,
                 "exclusive_unknown": total_exclusive.unknown,
                 "cleanable_bytes": parts.cleanable_bytes,
@@ -563,15 +560,7 @@ fn run_scan(args: ScanArgs, format: OutputFormat) -> Result<String, Error> {
             })
             .to_string()
         }
-        OutputFormat::Text => render_scan_text(
-            page,
-            total,
-            parts,
-            total_allocated_bytes,
-            total_exclusive,
-            end < total,
-            &report.warnings,
-        ),
+        OutputFormat::Text => render_scan_text(&report, page, parts, end < total),
     })
 }
 
@@ -610,10 +599,10 @@ fn run_catalog(args: CatalogArgs, format: OutputFormat) -> Result<String, Error>
             let mut lines = vec!["KIND\tECOSYSTEM\tSCOPE\tRESTORE\tCLEAN".to_owned()];
             lines.extend(page.iter().map(|entry| {
                 format!(
-                    "{}\t{}\t{:?}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}",
                     entry.kind,
                     entry.ecosystem,
-                    entry.scope,
+                    entry.scope.as_str(),
                     if entry.network_restore {
                         "network"
                     } else {
@@ -672,7 +661,7 @@ fn run_clean(args: CleanArgs, format: OutputFormat) -> Result<String, Error> {
         return Err(Error::ConfirmationRequired {
             count: outermost(&eligible).len(),
         });
-    } else if prompt_for_confirmation(&eligible)? {
+    } else if ask(&confirmation_text(&eligible))? {
         clean_candidates(&eligible, false)
     } else {
         let mut declined = clean_candidates(&eligible, true);
@@ -689,8 +678,11 @@ fn run_clean(args: CleanArgs, format: OutputFormat) -> Result<String, Error> {
     {
         return Err(Error::Conflict {
             message: format!(
-                "all {} selected targets were refused during final validation",
-                report.selected
+                "{} refused during final validation",
+                match report.selected {
+                    1 => "the selected target was".to_owned(),
+                    count => format!("all {count} selected targets were"),
+                }
             ),
         });
     }
@@ -698,30 +690,9 @@ fn run_clean(args: CleanArgs, format: OutputFormat) -> Result<String, Error> {
     Ok(render_clean(&report, format, &args.fields))
 }
 
-fn prompt_for_confirmation(candidates: &[CacheCandidate]) -> Result<bool, Error> {
-    eprint!("{}", confirmation_text(candidates));
-    std::io::stderr().flush().map_err(|source| Error::Io {
-        path: PathBuf::from("<stderr>"),
-        source,
-    })?;
-    let mut answer = String::new();
-    std::io::stdin()
-        .read_line(&mut answer)
-        .map_err(|source| Error::Io {
-            path: PathBuf::from("<stdin>"),
-            source,
-        })?;
-    Ok(matches!(
-        answer.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
-}
-
 /// The targets and the question. A cache inside another target goes with it, so
 /// only the outer one is listed and counted, as in the cleanup itself.
 fn confirmation_text(candidates: &[CacheCandidate]) -> String {
-    // A cache inside another one goes with it, so cleaning acts on and counts
-    // the outermost ones only.
     let candidates = outermost(candidates);
     let bytes: u64 = candidates.iter().map(|candidate| candidate.bytes).sum();
     let allocated_bytes: u64 = candidates
@@ -749,14 +720,18 @@ fn confirmation_text(candidates: &[CacheCandidate]) -> String {
         ));
     }
     text.push_str(&format!(
-        "Clean {} cache directories ({} apparent, {} allocated{})? {} require downloads to restore. [y/N] ",
-        candidates.len(),
+        "Clean {} ({} apparent, {} allocated{})? {}[y/N] ",
+        format_count(candidates.len(), "cache", "caches"),
         format_bytes(bytes),
         format_bytes(allocated_bytes),
         exclusive_bytes(candidates.iter().copied())
             .describe()
             .map_or_else(String::new, |frees| format!(", {frees}")),
-        downloads
+        match downloads {
+            0 => String::new(),
+            1 => "1 requires a download to restore. ".to_owned(),
+            count => format!("{count} require downloads to restore. "),
+        }
     ));
     text
 }
@@ -770,19 +745,22 @@ fn frees_column(exclusive_bytes: Option<u64>) -> String {
 }
 
 fn render_scan_text(
+    report: &ScanReport,
     page: &[CacheCandidate],
-    total: usize,
     parts: Breakdown,
-    total_allocated_bytes: u64,
-    total_exclusive: ExclusiveBytes,
     truncated: bool,
-    warnings: &[String],
 ) -> String {
+    let warnings = &report.warnings;
     let mut lines = vec![
         format!(
-            "Found {total} storage locations using {} apparent ({} allocated){}",
+            "Found {} using {} apparent ({} allocated){}",
+            format_count(
+                report.candidates.len(),
+                "storage location",
+                "storage locations"
+            ),
             format_bytes(parts.total_bytes()),
-            format_bytes(total_allocated_bytes),
+            format_bytes(report.total_allocated_bytes()),
             if truncated { " (output truncated)" } else { "" }
         ),
         format!(
@@ -792,20 +770,28 @@ fn render_scan_text(
             format_bytes(parts.scan_only_bytes),
         ),
     ];
-    if let Some(frees) = total_exclusive.describe() {
-        lines.push(format!("Deleting all of it {frees}"));
+    if let Some(frees) = report
+        .deletable_exclusive()
+        .and_then(|exclusive| exclusive.describe())
+    {
+        let subject = if report.candidates.iter().all(|cache| cache.cleanable) {
+            "all of it"
+        } else {
+            "everything but the scan-only caches"
+        };
+        lines.push(format!("Deleting {subject} {frees}"));
     }
     lines.push("APPARENT\tALLOCATED\tFREES\tAGE\tSCOPE\tKIND\tPATH".to_owned());
     lines.extend(page.iter().map(|candidate| {
         format!(
-            "{}\t{}\t{}\t{}\t{:?}\t{}\t{}{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}{}",
             format_bytes(candidate.bytes),
             format_bytes(candidate.allocated_bytes),
             frees_column(candidate.exclusive_bytes),
             candidate
                 .age_days
                 .map_or_else(|| "?".to_owned(), |days| format!("{days}d")),
-            candidate.scope,
+            candidate.scope.as_str(),
             candidate.kind,
             candidate.display_name(),
             scan_text_note(candidate)
@@ -817,10 +803,10 @@ fn render_scan_text(
         let (paths, others): (Vec<&String>, Vec<&String>) = warnings
             .iter()
             .partition(|warning| warning.starts_with('/'));
-        lines.push(match warnings.len() {
-            1 => "1 warning:".to_owned(),
-            count => format!("{count} warnings:"),
-        });
+        lines.push(format!(
+            "{}:",
+            format_count(warnings.len(), "warning", "warnings")
+        ));
         lines.extend(
             others
                 .into_iter()
@@ -908,27 +894,27 @@ fn render_docker_clean(
                 image_clean_lines(report)
             } else if report.dry_run {
                 vec![format!(
-                    "Would prune Docker build cache · {} reclaimable of {} used · rebuilding may require downloads",
+                    "Would prune Docker build cache; {} reclaimable of {} used; rebuilding may require downloads",
                     format_bytes(report.before.reclaimable_bytes),
                     format_bytes(report.before.bytes)
                 )]
             } else if report.before.reclaimable_bytes == 0 {
                 vec!["Docker build cache is already clean; nothing changed".to_owned()]
             } else if !report.confirmed {
-                vec!["Docker build-cache prune cancelled; nothing changed".to_owned()]
+                vec!["Docker build cache prune cancelled; nothing changed".to_owned()]
             } else if let Some(bytes) = report.reported_reclaimed_bytes {
                 vec![format!(
-                    "Pruned Docker build cache · {} reported reclaimed",
+                    "Pruned Docker build cache; {} reported reclaimed",
                     format_bytes(bytes)
                 )]
             } else if report.estimated_removed_bytes > 0 {
                 vec![format!(
-                    "Pruned Docker build cache · {} estimated removed",
+                    "Pruned Docker build cache; {} estimated removed",
                     format_bytes(report.estimated_removed_bytes)
                 )]
             } else {
                 vec![
-                    "Docker build-cache prune completed; no reclaimed bytes were reported"
+                    "Docker build cache prune completed; no reclaimed bytes were reported"
                         .to_owned(),
                 ]
             };
@@ -969,9 +955,13 @@ fn image_clean_lines(report: &NativeCleanReport) -> Vec<String> {
         return vec!["Docker image removal cancelled; nothing changed".to_owned()];
     }
     let mut lines = vec![format!(
-        "Removed {} of {} unused Docker images · {} estimated removed",
+        "Removed {} of {}; {} estimated removed",
         report.removed_images.len(),
-        report.images.len(),
+        format_count(
+            report.images.len(),
+            "unused Docker image",
+            "unused Docker images"
+        ),
         format_bytes(report.estimated_removed_bytes)
     )];
     lines.extend(
@@ -997,7 +987,7 @@ fn render_clean(report: &CleanReport, format: OutputFormat, fields: &[String]) -
         }
         OutputFormat::Text => {
             let mut summary = format!(
-                "{} {} of {} selected caches; {} protected; {} scan-only; {} apparent, {} allocated{}",
+                "{} {} of {}; {} protected; {} scan-only; {} apparent, {} allocated{}",
                 if report.dry_run {
                     "Would clean"
                 } else {
@@ -1008,7 +998,7 @@ fn render_clean(report: &CleanReport, format: OutputFormat, fields: &[String]) -
                 } else {
                     report.cleaned
                 },
-                report.selected,
+                format_count(report.selected, "selected cache", "selected caches"),
                 report.protected_skipped,
                 report.policy_skipped,
                 format_bytes(if report.dry_run {
@@ -1034,8 +1024,8 @@ fn render_clean(report: &CleanReport, format: OutputFormat, fields: &[String]) -
             }
             if !report.deferred_paths.is_empty() {
                 summary.push_str(&format!(
-                    "; {} removal(s) accepted but not finished by the owning tool, their size is not counted as freed",
-                    report.deferred_paths.len()
+                    "; {} accepted but not finished by the owning tool, size not counted as freed",
+                    format_count(report.deferred_paths.len(), "removal", "removals")
                 ));
             }
             if !report.dry_run {
@@ -1341,9 +1331,51 @@ mod tests {
 
         let text = confirmation_text(&report.candidates);
         assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(text.contains("Clean 1 cache (32 B apparent"), "{text}");
+    }
+
+    #[test]
+    fn a_text_scan_counts_one_location_and_says_what_deleting_covers() {
+        let temp = tempfile::tempdir().unwrap();
+        let modules = temp.path().join("node_modules");
+        fs::create_dir(&modules).unwrap();
+        fs::write(temp.path().join("package.json"), "{}").unwrap();
+        fs::write(modules.join("state"), [0_u8; 32]).unwrap();
+        let mut report = discover(&DiscoveryOptions {
+            roots: vec![temp.path().to_path_buf()],
+            scope: ScopeFilter::Project,
+            kinds: Vec::new(),
+            protect_days: 7,
+        })
+        .unwrap();
+        assert_eq!(report.candidates.len(), 1);
+        report.candidates[0].exclusive_bytes = Some(4096);
+        let render = |report: &ScanReport| {
+            let parts = breakdown(&report.candidates, 7);
+            render_scan_text(report, &report.candidates, parts, false)
+        };
+
+        let one = render(&report);
+        assert!(one.starts_with("Found 1 storage location using "), "{one}");
+        assert!(one.contains("\tproject\tnode-modules\t"), "{one}");
         assert!(
-            text.contains("Clean 1 cache directories (32 B apparent"),
-            "{text}"
+            one.contains("\nDeleting all of it frees at least 4.0 KiB\n"),
+            "{one}"
+        );
+
+        let mut kept = report.candidates[0].clone();
+        kept.cleanable = false;
+        report.candidates.push(kept);
+        let both = render(&report);
+        assert!(
+            both.starts_with("Found 2 storage locations using "),
+            "{both}"
+        );
+        assert!(
+            both.contains(
+                "\nDeleting everything but the scan-only caches frees at least 4.0 KiB\n"
+            ),
+            "{both}"
         );
     }
 }
