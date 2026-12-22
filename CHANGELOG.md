@@ -6,6 +6,12 @@ All notable changes to CacheFerret are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The text output of `scan` and `catalog` spells scopes `project` and `global`,
+  the way `--scope` and the JSON output do. Scripts that match the capitalized
+  names need to allow for it.
+
 ## [0.5.7](https://github.com/rvben/cacheferret/compare/v0.5.6...v0.5.7) - 2026-12-22
 
 ### Changed
