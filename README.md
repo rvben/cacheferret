@@ -208,7 +208,7 @@ totals.
 | --- | --- | --- |
 | Rust | Cargo `target/`, and the incremental compilation cache inside it | Cargo registry and git checkouts, and each installed rustup toolchain that is not the default, an override or `RUSTUP_TOOLCHAIN` (removed with `rustup toolchain uninstall`; scan-only while a scanned project pins it) |
 | Python | virtualenvs, bytecode, pytest, mypy, Ruff, tox, nox | pip, uv, Poetry downloads (not its virtualenvs), and pre-commit/prek (not the unstaged changes prek saves) |
-| JavaScript | `node_modules`, Next.js, Nuxt and SvelteKit output, and Angular, Turborepo and Parcel caches | npm, npx (one entry per set of packages), pnpm, Yarn, Bun, Deno, node-gyp, Electron, Playwright, Puppeteer, and Cypress |
+| JavaScript | `node_modules`, Next.js, Nuxt and SvelteKit output, and Angular, Turborepo and Parcel caches | npm, npx (one entry per set of packages), pnpm store and metadata, Yarn, Corepack, Bun, Deno, node-gyp, Electron, Playwright, Puppeteer, and Cypress |
 | Go | - | compiler, module, golangci-lint, and goimports caches |
 | JVM/Android | Gradle output and project cache, Maven `target/` | Gradle and Plugin Verifier; Maven repository (scan-only) |
 | .NET | `bin/`, `obj/` | NuGet packages |

@@ -2544,6 +2544,8 @@ fn tool_downloads_are_listed_without_what_cannot_be_rebuilt() {
         (".cache/golangci-lint", "golangci-lint-cache"),
         (".cache/mise", "mise-cache"),
         (".cache/node-gyp", "node-gyp-cache"),
+        (".cache/node/corepack/v1", "corepack-cache"),
+        (".cache/pnpm", "pnpm-cache"),
         (".cache/pypoetry/artifacts", "poetry-cache"),
         (".cache/pypoetry/cache", "poetry-cache"),
         (".cache/sccache", "sccache"),
@@ -2562,6 +2564,7 @@ fn tool_downloads_are_listed_without_what_cannot_be_rebuilt() {
             ("Library/Caches/golangci-lint", "golangci-lint-cache"),
             ("Library/Caches/mise", "mise-cache"),
             ("Library/Caches/node-gyp", "node-gyp-cache"),
+            ("Library/Caches/pnpm", "pnpm-cache"),
             ("Library/Caches/pypoetry/artifacts", "poetry-cache"),
             ("Library/Caches/pypoetry/cache", "poetry-cache"),
         ]);
@@ -2574,6 +2577,8 @@ fn tool_downloads_are_listed_without_what_cannot_be_rebuilt() {
         &[
             // Unstaged changes that prek set aside.
             ".cache/prek/patches/1-2.patch",
+            // The package manager versions to use by default.
+            ".cache/node/corepack/lastKnownGood.json",
             ".cache/pypoetry/virtualenvs/app/bin/python",
             "Library/Caches/pypoetry/virtualenvs/app/bin/python",
             ".yarn/berry/index/settings",

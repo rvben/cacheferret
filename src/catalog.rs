@@ -219,6 +219,20 @@ pub fn catalog() -> Vec<CatalogEntry> {
             true
         ),
         entry!(
+            "pnpm-cache",
+            "javascript",
+            Global,
+            "pnpm metadata and dlx cache",
+            true
+        ),
+        entry!(
+            "corepack-cache",
+            "javascript",
+            Global,
+            "Corepack package manager downloads",
+            true
+        ),
+        entry!(
             "yarn-cache",
             "javascript",
             Global,
@@ -1010,6 +1024,7 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
                 global(mac_caches.join("go-build"), "go-build-cache", "go", false),
                 global(mac_caches.join("composer"), "composer-cache", "php", true),
                 global(mac_caches.join("ccache"), "ccache", "cpp", false),
+                global(mac_caches.join("pnpm"), "pnpm-cache", "javascript", true),
                 global(mac_caches.join("Yarn"), "yarn-cache", "javascript", true),
                 global(
                     mac_caches.join("node-gyp"),
@@ -1105,6 +1120,7 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
             global(cache.join("ccache"), "ccache", "cpp", false),
             global(cache.join("zig"), "zig-global-cache", "zig", true),
             global(cache.join("composer"), "composer-cache", "php", true),
+            global(cache.join("pnpm"), "pnpm-cache", "javascript", true),
             global(cache.join("yarn"), "yarn-cache", "javascript", true),
             global(cache.join("node-gyp"), "node-gyp-cache", "javascript", true),
             global(cache.join("electron"), "electron-cache", "javascript", true),
@@ -1122,6 +1138,14 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
         ]);
     }
     if let Some(cache) = &cache {
+        // Corepack uses this path on macOS too. Next to the downloads it keeps
+        // the versions to use by default, which `corepack install -g` sets.
+        paths.extend(parts_of(
+            &cache.join("node/corepack"),
+            &["v1"],
+            "corepack-cache",
+            "javascript",
+        ));
         // The unstaged changes prek sets aside while hooks run are in `patches`.
         paths.extend(parts_of(
             &cache.join("prek"),
@@ -1420,6 +1444,8 @@ mod tests {
             "jetbrains-plugin-verifier-cache",
             "npx-cache",
             "playwright-cache",
+            "pnpm-cache",
+            "corepack-cache",
             "pre-commit-cache",
             "trivy-cache",
         ] {
