@@ -12,6 +12,7 @@ test_command = "make test"
 
 [changelog]
 unconventional = "exclude"
+contributors = true
 
 [[version_files]]
 glob = "docs/product.md"
