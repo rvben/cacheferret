@@ -2376,6 +2376,8 @@ fn listed_caches(home: &std::path::Path, scope: &str) -> Vec<(String, String)> {
         .args(["scan", "--scope", scope, "--root"])
         .arg(&home)
         .env("HOME", &home)
+        // No simctl or rustup of the machine takes part.
+        .env("PATH", &home)
         .env_remove("XDG_CACHE_HOME")
         .env_remove("HF_HUB_CACHE")
         .env_remove("HF_HOME")
@@ -2617,6 +2619,7 @@ fn a_relative_cache_home_does_not_make_project_directories_caches() {
         .args(["scan", "--scope", "global", "--fields", "kind"])
         .current_dir(home.path().join("app"))
         .env("HOME", home.path())
+        .env("PATH", home.path())
         .env("XDG_CACHE_HOME", ".")
         .output()
         .unwrap();
