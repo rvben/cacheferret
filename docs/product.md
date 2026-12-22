@@ -79,8 +79,8 @@ scoped view.
 
 Background work remains visible and never freezes input. Recognized caches
 appear immediately as sizing rows, completed measurements become browsable and
-deletable as they arrive, and rescans preserve the previous workspace until the fresh
-snapshot is ready. Before the user interacts, focus follows the leading
+deletable as they arrive, and rescans preserve the previous workspace until the
+fresh snapshot is ready. Before the user interacts, focus follows the leading
 measured result. Navigation, filtering, or selection transfers focus ownership
 to the user, after which scan updates preserve the focused path while rows
 reorder. Focus never implies cleanup selection, and caches are never selected
@@ -103,23 +103,23 @@ not a decorative wrapper around the CLI.
 When global storage is in scope and cache-kind filters are not active, Docker
 inspection runs independently of the filesystem scan. Images, containers,
 volumes, and build cache can take up to 60 seconds to inspect. A persistent
-"Checking Docker storage…" status keeps that work visible without blocking
+"Checking Docker storage..." status keeps that work visible without blocking
 filesystem cleanup. A timeout is labeled explicitly and can be retried with
 `r`; rescanning while inspection is pending reuses the active inspection.
-Images, containers, volumes, and build cache appear after filesystem cache rows, ordered by
-Docker-reported reclaimable bytes. They use daemon scope, never fake paths,
-and always keep their action visible in compact layouts. Ordinary build cache
-is the only selectable Docker resource in the TUI; images, containers,
-volumes, and broader internal/frontend build records are inspection-only
-there. The images row points to `cacheferret docker clean --unused-images`,
-whose confirmation must list each image by name and size. Build-cache
-cleanup always requires confirmation, refreshes Docker's estimate before the
-prompt and immediately before mutation, and runs only
-`docker builder prune --force` without `--all`. Mixed filesystem and
-build-cache selections use one confirmation while keeping their measurements
-separate. Missing, stopped, remote, permission-denied, slow, or malformed
-Docker responses degrade to bounded diagnostics without failing the filesystem
-scan.
+Images, containers, volumes, and build cache appear after filesystem cache
+rows, ordered by Docker-reported reclaimable bytes. They use daemon scope,
+never fake paths, and always keep their action visible in compact layouts.
+Ordinary build cache is the only selectable Docker resource in the TUI; images,
+containers, volumes, and broader internal/frontend build records are
+inspection-only there. The images row points to
+`cacheferret docker clean --unused-images`, whose confirmation must list each
+image by name and size. Build-cache cleanup always requires confirmation,
+refreshes Docker's estimate before the prompt and immediately before mutation,
+and runs only `docker builder prune --force` without `--all`. Mixed filesystem
+and build-cache selections use one confirmation while keeping their
+measurements separate. Missing, stopped, remote, permission-denied, slow, or
+malformed Docker responses degrade to bounded diagnostics without failing the
+filesystem scan.
 
 ### Storage accounting
 
@@ -164,14 +164,15 @@ entry that has become scan-only from the selection.
 Pressing `d` uses the measurements already displayed to decide whether to
 prompt, without another tree walk before the prompt or after confirmation.
 Measured rows can be selected and deleted while discovery and sizing continue;
-`a` selects only currently measured, deletable rows in the visible view.
-Sizing rows and unrefreshed warm-start hints remain unavailable for deletion.
-Late scan results must not restore deleted rows or dismiss an active operation.
+`a` selects only currently measured, deletable rows in the visible view. Sizing
+rows and unrefreshed warm-start hints remain unavailable for deletion. Late
+scan results must not restore deleted rows or dismiss an active operation.
 Sizes and ages reflect the scan measurement, so reported removed sizes are
 estimates. Immediately before removal, CacheFerret revalidates each path,
-filesystem identity, containment, kind, ownership markers, and symlink policy. Temporary
-trees that require quiescence must also match their scan-time safety fingerprint.
-A changed or unsafe target produces a conflict instead of being removed.
+filesystem identity, containment, kind, ownership markers, and symlink policy.
+Temporary trees that require quiescence must also match their scan-time safety
+fingerprint. A changed or unsafe target produces a conflict instead of being
+removed.
 
 Docker build-cache cleanup is deliberately stricter than ordinary low-risk
 directory cleanup because it is shared daemon state and restoration may require
@@ -261,15 +262,14 @@ brand claims or declare an unreviewed replacement final.
 - `README.md` documents the public promise, command surface, safety model,
   supported cache catalog, installation methods, and storage terminology.
 - `src/catalog.rs`, `src/scanner.rs`, `src/cleaner.rs`, `src/docker.rs`, and
-  `src/tui.rs` are the
-  behavioral source of truth for recognition, measurement, mutation safety,
-  and the interactive workspace.
+  `src/tui.rs` are the behavioral source of truth for recognition, measurement,
+  mutation safety, and the interactive workspace.
 - `cacheferret schema` and `src/schema.rs` expose the offline machine contract.
 - Unit, integration, PTY, conformance, packaging, and release checks exercise
   the claimed behavior.
-- `docs/native-cleanup.md` records the bounded design for future native cleanup
-  adapters.
-- Version 0.5.0 is published through crates.io, PyPI, GitHub Releases, and the
+- `docs/native-cleanup.md` documents the native cleanup adapters, their
+  boundaries, and the rule for adding another.
+- Releases are published through crates.io, PyPI, GitHub Releases, and the
   Homebrew tap, with native macOS and Linux artifacts described in the README.
 - No testimonials, customer logos, usage analytics, or performance claims are
   approved evidence; future work must not invent them.

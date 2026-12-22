@@ -5,8 +5,7 @@ issues even when they do not cross a traditional privilege boundary.
 
 ## Supported versions
 
-The latest released version receives security fixes. Before the first public
-release, fixes are made on `main`.
+The latest released version receives security fixes.
 
 ## Reporting a vulnerability
 

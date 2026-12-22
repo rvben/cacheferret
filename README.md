@@ -74,18 +74,22 @@ cacheferret clean --scope global --include-recent --yes
 
 Inside the TUI, use the arrow keys or `j`/`k` to move, `Space` to select and
 advance, `a` to toggle all visible caches, and `d` to delete the selection or
-focused cache. Use `/` to filter and `Tab` to cycle scopes. Risky batches use a
-single compact `y`/`n` prompt. Press `w` to read what the scan could not check
-and `?` for the complete shortcut guide.
+focused cache when nothing is selected. Use `/` to filter and `Tab` to cycle
+scopes. Risky batches use a single compact `y`/`n` prompt. Press `w` to read
+what the scan could not check and `?` for the complete shortcut guide.
+
 Catalog entries marked scan-only are listed for their size and are never
-selected or deleted, in the TUI or from the CLI.
+selected or deleted, in the TUI or from the CLI. The details pane and
+`scan_only_reason` say why when a kind that can normally be cleaned is kept,
+such as a booted simulator device.
+
 Docker build cache participates in the same selection model and always asks for
-confirmation. Docker images, containers, and volumes are inspection-only in
-the TUI; unused tagged images are removed with
-`cacheferret docker clean --unused-images`.
-Docker inspection runs in the background with a 60-second limit. The TUI shows
-“Checking Docker storage…” while you continue browsing and deleting filesystem
-caches; if the inspection times out, press `r` to retry.
+confirmation. Docker images, containers, and volumes are inspection-only in the
+TUI; unused tagged images are removed with
+`cacheferret docker clean --unused-images`. Docker inspection runs in the
+background with a 60-second limit. The TUI shows "Checking Docker storage..."
+while you continue browsing and deleting filesystem caches; if the inspection
+times out, press `r` to retry.
 
 After a successful TUI scan, CacheFerret keeps a small private snapshot of known
 cache paths. Later launches show those paths immediately with approximate prior
@@ -93,10 +97,10 @@ sizes while fresh measurements run in the background; stale rows cannot be
 selected or deleted. Set `CACHEFERRET_NO_CACHE=1` to disable this warm-start
 accelerator.
 
-CacheFerret adapts automatically to truecolor, 256-color, basic ANSI, no-color, and
-non-UTF-8 terminals. Set `NO_COLOR=1` for an uncolored interface,
-`CACHEFERRET_ASCII=1` for ASCII-only glyphs, or
-`CACHEFERRET_REDUCE_MOTION=1` for static progress indicators.
+CacheFerret adapts automatically to truecolor, 256-color, basic ANSI, no-color,
+and non-UTF-8 terminals. Set `NO_COLOR=1` for an uncolored interface,
+`CACHEFERRET_ASCII=1` for ASCII-only glyphs, or `CACHEFERRET_REDUCE_MOTION=1`
+for static progress indicators.
 
 Output is human-readable on a terminal and JSON when piped:
 
@@ -110,8 +114,8 @@ cacheferret docker --fields kind,reclaimable_bytes |
 
 Every scan splits its total by what a routine cleanup would do with it:
 `cleanable_bytes` can go now, `protected_bytes` was used recently or has an
-unknown age, and `scan_only_bytes` is never cleaned. The TUI
-header and the text output show the same split.
+unknown age, and `scan_only_bytes` is never cleaned. The TUI header and the
+text output show the same split.
 
 ## Safety model
 
@@ -151,7 +155,8 @@ header and the text output show the same split.
   deletion. Active writers cause cleanup to stop with a conflict.
 - `--dry-run` follows the same discovery and eligibility policy without
   deleting anything, and lists every selected path with its apparent size,
-  allocated-block estimate, what its removal frees at the least, and restore requirements.
+  allocated-block estimate, what its removal frees at the least, and restore
+  requirements.
 - Docker storage is inspected through a bounded native command. Only ordinary
   build cache is selectable. Cleanup refreshes the estimate before confirmation
   and again before mutation, then runs exactly `docker builder prune --force`.
@@ -178,63 +183,64 @@ CacheFerret reports storage in four deliberately separate layers:
   the filesystem or the owning tool does not tell, such as on Btrfs and XFS, or
   where part of the tree cannot be read.
 - **Observed disk-free change** is sampled immediately before and after a real
-  cleanup. It is the strongest available answer to “what did this cleanup free?”
+  cleanup. It is the strongest available answer to "what did this cleanup free?"
   but remains a net filesystem measurement, so concurrent writes, snapshots,
   delayed reclamation, compression, and shared clone blocks can make it differ
-  from both size estimates—or even make it negative.
+  from both size estimates, or even make it negative.
 
 JSON exposes the explicit `apparent_bytes_*`, `allocated_bytes_*`,
-`exclusive_bytes*`, and `filesystem_deltas` fields. Free-space deltas remain per filesystem and are not
-summed across volumes, because APFS volumes may share one underlying storage
-pool. The older `bytes_selected` and `bytes_reclaimed_estimate` fields remain as
-apparent-byte compatibility aliases.
+`exclusive_bytes*`, and `filesystem_deltas` fields. Free-space deltas remain
+per filesystem and are not summed across volumes, because APFS volumes may
+share one underlying storage pool. The older `bytes_selected` and
+`bytes_reclaimed_estimate` fields remain as apparent-byte compatibility
+aliases.
 
 Docker-managed storage is reported separately using Docker's native total and
 reclaimable estimates. These values are not filesystem-path measurements and
-are never folded into apparent, allocated, exclusive, or observed-free-space totals.
+are never folded into apparent, allocated, exclusive, or observed-free-space
+totals.
 
 ## Supported caches
 
-`cacheferret catalog` returns the complete machine-readable catalog. The first
-release covers:
+`cacheferret catalog` returns the complete machine-readable catalog. It covers:
 
 | ecosystem | project caches | shared caches |
 | --- | --- | --- |
 | Rust | Cargo `target/`, and the incremental compilation cache inside it | Cargo registry and git checkouts, and each installed rustup toolchain that is not the default, an override or `RUSTUP_TOOLCHAIN` (removed with `rustup toolchain uninstall`; scan-only while a scanned project pins it) |
 | Python | virtualenvs, bytecode, pytest, mypy, Ruff, tox, nox | pip, uv, Poetry downloads (not its virtualenvs), and pre-commit/prek (not the unstaged changes prek saves) |
 | JavaScript | `node_modules`, Next.js, Nuxt and SvelteKit output, and Angular, Turborepo and Parcel caches | npm, npx (one entry per set of packages), pnpm, Yarn, Bun, Deno, node-gyp, Electron, Playwright, Puppeteer, and Cypress |
-| Go | — | compiler, module, golangci-lint, and goimports caches |
+| Go | - | compiler, module, golangci-lint, and goimports caches |
 | JVM/Android | Gradle output and project cache, Maven `target/` | Gradle and Plugin Verifier; Maven repository (scan-only) |
 | .NET | `bin/`, `obj/` | NuGet packages |
 | Ruby/PHP | Bundler and Composer dependencies | RubyGems and Composer caches |
 | Swift | SwiftPM `.build/` | SwiftPM caches, CocoaPods, and Xcode DerivedData |
-| Xcode | — | iOS, watchOS, tvOS, and visionOS DeviceSupport symbols, one entry per device and OS build; shut-down simulator devices that have installed apps (removed with `xcrun simctl delete`); simulator runtimes that `simctl` reports as deletable and no booted device uses (removed with `xcrun simctl runtime delete`), unprotected regardless of age once a newer runtime for the same platform is installed and the old one's devices are all shut down and hold no apps |
+| Xcode | - | iOS, watchOS, tvOS, and visionOS DeviceSupport symbols, one entry per device and OS build; shut-down simulator devices that have installed apps (removed with `xcrun simctl delete`); simulator runtimes that `simctl` reports as deletable and whose devices are all shut down (removed with `xcrun simctl runtime delete`), unprotected regardless of age once a newer runtime for the same platform is installed and the old one's devices are all shut down and hold no apps |
 | C/C++ | verified CMake build trees | ccache and sccache |
 | Zig/Dart/Elixir | project build and dependency state | Zig, pub, and Hex caches |
 | Haskell | Stack and Cabal project output | Stack and Cabal stores |
 | Terraform/R | modules, providers, renv project libraries | configured provider; renv cache (scan-only) |
-| macOS | — | Chrome signing clones, temporary build caches, and large temporary workspaces (scan-only) |
+| macOS | - | Chrome signing clones, temporary build caches, and large temporary workspaces (scan-only) |
 | WebAssembly | - | Wasmtime compiled modules |
 | Homebrew | - | downloaded bottles, casks, and sources; installed versions are not touched |
 | AI | - | Hugging Face models and datasets (scan-only) |
 | Security | - | Trivy databases and scan results |
-| Other | any directory with a valid `CACHEDIR.TAG` | — |
+| Other | any directory with a valid `CACHEDIR.TAG` | - |
 
 Docker build data is intentionally not treated as a directory cache.
 `cacheferret docker` uses `docker system df` to report images, containers,
 volumes, and build cache as distinct native resources. The TUI shows the same
 daemon-scoped rows when global storage is in scope. Ordinary build cache can be
 selected and pruned, and unused tagged images can be removed from the CLI;
-every removal gets a fresh preview and explicit confirmation. The bounded adapter contract and native cleanup opportunities for
-other package managers are documented in
-[docs/native-cleanup.md](docs/native-cleanup.md).
+every removal gets a fresh preview and explicit confirmation. The bounded
+adapter contract and native cleanup opportunities for other package managers
+are documented in [docs/native-cleanup.md](docs/native-cleanup.md).
 
 A Rust toolchain that a project pins in `rust-toolchain.toml` or
 `rust-toolchain` is listed as scan-only, and `scan_only_reason` names the file.
 Pins are read from the scanned roots and the directories above them, and again
 right before a removal. While one of them cannot be read, no toolchain is
-offered for removal. A scan that does not cover the default project roots,
-such as `--scope global`, warns that a project elsewhere may still use a listed
+offered for removal. A scan that does not cover the default project roots, such
+as `--scope global`, warns that a project elsewhere may still use a listed
 toolchain.
 
 Hugging Face downloads are scan-only because models can be gated or removed
@@ -295,7 +301,7 @@ cacheferret schema docker clean
 
 | exit | kind | meaning |
 | ---: | --- | --- |
-| `0` | — | Success, including a no-op clean |
+| `0` | - | Success, including a no-op clean |
 | `2` | `invalid_input` | Invalid root, cache kind, field, or value |
 | `3` | `usage` | Invalid command-line invocation |
 | `4` | `io` | Filesystem or process operation failed |
@@ -307,16 +313,13 @@ cacheferret schema docker clean
 ## Development
 
 ```sh
-make check        # format, clippy, and tests
+make check        # formatting, Clippy, packaging syntax, and tests
 make conformance  # build and score the CLI against clispec.dev
 ```
 
 See [docs/releasing.md](docs/releasing.md) for the release checklist and
 [docs/product.md](docs/product.md) for the durable product direction. See
 [SECURITY.md](SECURITY.md) for private vulnerability reporting.
-
-The generated mascot and wordmark in `assets/` are initial brand concepts. A
-future design pass can trace the chosen mark into deterministic SVG assets.
 
 ## License
 
