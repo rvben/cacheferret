@@ -32,11 +32,11 @@ pub fn contract() -> Value {
                 "media_type": "application/x-terminal",
                 "errors": ["invalid_input", "io"],
                 "stability": "stable",
-                "example": {"args": ["--root", ".", "--scope", "project"]}
+                "example": {"args": ["tui", "--root", ".", "--scope", "project"]}
             },
             {
                 "name": "scan",
-                "description": "Find and size developer caches without changing anything. Also runs when no command is given outside an interactive terminal.",
+                "description": "Find and size developer caches without changing anything. The JSON envelope splits total_bytes into cleanable_bytes, protected_bytes (recent or of unknown age) and scan_only_bytes. total_exclusive_bytes adds up exclusive_bytes over every item, scan-only ones included, leaving out the exclusive_unknown items for which it is not known (null when it is known for none). Totals and exclusive_unknown count an item that lies inside another listed one as part of that one; warnings lists what could not be checked. Also runs when no command is given outside an interactive terminal.",
                 "effects": "read_only",
                 "mutating": false,
                 "cardinality": "unbounded",
@@ -50,11 +50,11 @@ pub fn contract() -> Value {
                 "output_fields": candidate_fields(),
                 "errors": ["invalid_input", "io"],
                 "stability": "stable",
-                "example": {"args": ["--scope", "project", "--root", ".", "--limit", "10"]}
+                "example": {"args": ["scan", "--scope", "project", "--root", ".", "--limit", "10"]}
             },
             {
                 "name": "docker",
-                "description": "Inspect Docker-managed storage without changing daemon state. Build-cache cleanup is available as docker clean.",
+                "description": "Inspect Docker-managed storage without changing daemon state. Build-cache and unused-image cleanup are available as docker clean.",
                 "effects": "read_only",
                 "mutating": false,
                 "cardinality": "unbounded",
@@ -68,11 +68,11 @@ pub fn contract() -> Value {
                 "output_fields": native_resource_fields(),
                 "errors": ["invalid_input"],
                 "stability": "stable",
-                "example": {"args": ["--fields", "kind,reclaimable_bytes"]}
+                "example": {"args": ["docker", "--fields", "kind,reclaimable_bytes"]}
             },
             {
                 "name": "docker clean",
-                "description": "Prune ordinary Docker build cache after a fresh preview and confirmation. Never prunes images, containers, volumes, or internal/frontend cache records selected by --all.",
+                "description": "Prune ordinary Docker build cache after a fresh preview and confirmation, or with --unused-images remove the tagged images no container (running or stopped) uses. Image removal runs docker image rm per reference without force, and keeps an image that changed or gained a container since the preview. Never removes containers, volumes, untagged images, or internal/frontend cache records selected by --all.",
                 "effects": "idempotent",
                 "mutating": true,
                 "cardinality": "single",
@@ -82,7 +82,7 @@ pub fn contract() -> Value {
                 "output_fields": native_clean_fields(),
                 "errors": ["invalid_input", "confirmation_required", "native_unavailable", "native_protocol"],
                 "stability": "stable",
-                "example": {"args": ["--dry-run"]}
+                "example": {"args": ["docker", "clean", "--dry-run"]}
             },
             {
                 "name": "clean",
@@ -106,6 +106,7 @@ pub fn contract() -> Value {
                     {"name": "bytes_selected", "type": "integer"},
                     {"name": "apparent_bytes_selected", "type": "integer"},
                     {"name": "allocated_bytes_selected", "type": "integer"},
+                    {"name": "exclusive_bytes_selected", "type": "integer", "nullable": true, "description": "What removing the selection frees at the least. Leaves out targets of unknown exclusive size, and is null when it is unknown for all of them."},
                     {"name": "bytes_reclaimed_estimate", "type": "integer"},
                     {"name": "apparent_bytes_removed", "type": "integer"},
                     {"name": "allocated_bytes_removed_estimate", "type": "integer"},
@@ -130,13 +131,16 @@ pub fn contract() -> Value {
                             "fields": [
                                 {"name": "kind", "type": "string"},
                                 {"name": "path", "type": "string"},
+                                {"name": "label", "type": "string", "nullable": true},
                                 {"name": "bytes", "type": "integer"},
                                 {"name": "allocated_bytes", "type": "integer"},
+                                {"name": "exclusive_bytes", "type": "integer", "nullable": true},
                                 {"name": "network_restore", "type": "boolean"}
                             ]
                         }
                     },
                     {"name": "cleaned_paths", "type": "array", "items": {"type": "string"}},
+                    {"name": "deferred_paths", "type": "array", "items": {"type": "string"}},
                     {
                         "name": "skipped_paths",
                         "type": "array",
@@ -151,7 +155,7 @@ pub fn contract() -> Value {
                 ],
                 "errors": ["invalid_input", "confirmation_required", "conflict", "io"],
                 "stability": "stable",
-                "example": {"args": ["--root", ".", "--dry-run"]}
+                "example": {"args": ["clean", "--root", ".", "--dry-run"]}
             },
             {
                 "name": "catalog",
@@ -175,7 +179,7 @@ pub fn contract() -> Value {
                     {"name": "cleanable", "type": "boolean"}
                 ],
                 "stability": "stable",
-                "example": {"args": []}
+                "example": {"args": ["catalog"]}
             },
             {
                 "name": "schema",
@@ -212,7 +216,7 @@ pub fn contract() -> Value {
             {"kind": "native_protocol", "exit_code": 8, "retryable": false, "description": "A native provider returned data CacheFerret could not safely interpret."}
         ],
         "extensions": {
-            "homepage": env!("CARGO_PKG_HOMEPAGE"),
+            "homepage": env!("CARGO_PKG_REPOSITORY"),
             "safety": {
                 "follows_symlinks": false,
                 "default_protect_days": 7,
@@ -296,8 +300,9 @@ fn native_inspection_args() -> Vec<Value> {
 
 fn native_clean_args() -> Vec<Value> {
     vec![
-        json!({"name": "--dry-run", "type": "boolean", "default": false, "description": "Freshly inspect and report the build-cache prune without changing Docker state."}),
-        json!({"name": "--yes", "short": "-y", "type": "boolean", "default": false, "description": "Confirm the build-cache prune non-interactively."}),
+        json!({"name": "--unused-images", "type": "boolean", "default": false, "description": "Remove tagged images that no container, running or stopped, uses instead of pruning the build cache. They must be downloaded or rebuilt again before use."}),
+        json!({"name": "--dry-run", "type": "boolean", "default": false, "description": "Freshly inspect and report the cleanup without changing Docker state."}),
+        json!({"name": "--yes", "short": "-y", "type": "boolean", "default": false, "description": "Confirm the cleanup non-interactively."}),
         json!({"name": "--fields", "type": "string[]", "required": false, "description": "Report fields to include in structured output."}),
     ]
 }
@@ -305,7 +310,7 @@ fn native_clean_args() -> Vec<Value> {
 fn native_clean_fields() -> Vec<Value> {
     vec![
         json!({"name": "provider", "type": "string", "enum": ["docker"]}),
-        json!({"name": "kind", "type": "string", "enum": ["docker-build-cache"]}),
+        json!({"name": "kind", "type": "string", "enum": ["docker-build-cache", "docker-images"]}),
         json!({"name": "changed", "type": "boolean"}),
         json!({"name": "dry_run", "type": "boolean"}),
         json!({"name": "confirmed", "type": "boolean"}),
@@ -313,6 +318,23 @@ fn native_clean_fields() -> Vec<Value> {
         json!({"name": "after", "type": "object", "nullable": true, "fields": native_resource_fields()}),
         json!({"name": "reported_reclaimed_bytes", "type": "integer", "nullable": true}),
         json!({"name": "estimated_removed_bytes", "type": "integer"}),
+        json!({"name": "trim", "type": "object", "nullable": true, "description": "Filesystem trim run after the prune when the active Docker endpoint is a Colima VM, whose data disk does not release freed blocks on its own. The byte count is what fstrim reports as submitted for discard, which can include extents discarded before, so it is not host space reclaimed. Null when no trim applies or it failed (see diagnostics).", "fields": [
+            {"name": "method", "type": "string", "enum": ["colima-fstrim"]},
+            {"name": "profile", "type": "string"},
+            {"name": "trim_reported_bytes", "type": "integer", "nullable": true}
+        ]}),
+        json!({"name": "images", "type": "array", "description": "Unused tagged images the cleanup covers, largest unshared size first. Empty for the build cache.", "items": {"type": "object", "fields": [
+            {"name": "reference", "type": "string", "description": "repository:tag, the name the image is removed by."},
+            {"name": "id", "type": "string"},
+            {"name": "bytes", "type": "integer", "description": "Logical size, including layers shared with other images."},
+            {"name": "unique_bytes", "type": "integer", "description": "Size of the layers no other image shares; removal frees at least this."},
+            {"name": "created", "type": "string", "nullable": true, "description": "Docker's relative creation time, such as \"5 days ago\"."}
+        ]}}),
+        json!({"name": "removed_images", "type": "array", "items": {"type": "string"}, "description": "References of the images that were removed."}),
+        json!({"name": "skipped_images", "type": "array", "description": "Confirmed images that were kept: Docker refused them, or they changed or gained a container after the preview.", "items": {"type": "object", "fields": [
+            {"name": "reference", "type": "string"},
+            {"name": "reason", "type": "string"}
+        ]}}),
         json!({"name": "diagnostics", "type": "array", "items": {"type": "object", "fields": [
             {"name": "provider", "type": "string"},
             {"name": "kind", "type": "string"},
@@ -331,7 +353,7 @@ fn native_resource_fields() -> Vec<Value> {
         json!({"name": "active_count", "type": "integer"}),
         json!({"name": "bytes", "type": "integer"}),
         json!({"name": "reclaimable_bytes", "type": "integer"}),
-        json!({"name": "cleanable", "type": "boolean", "description": "True only for resource classes with a bounded, separately confirmed native cleanup flow. Currently Docker build cache only."}),
+        json!({"name": "cleanable", "type": "boolean", "description": "True only for resource classes with a bounded, separately confirmed native cleanup flow. Docker build cache in the TUI; unused tagged images are removed with docker clean --unused-images."}),
     ]
 }
 
@@ -341,12 +363,16 @@ fn candidate_fields() -> Vec<Value> {
         json!({"name": "ecosystem", "type": "string"}),
         json!({"name": "scope", "type": "string", "enum": ["project", "global"]}),
         json!({"name": "path", "type": "string"}),
+        json!({"name": "label", "type": "string", "nullable": true, "description": "Human-readable name for entries whose path alone does not identify them, such as a simulator device or runtime."}),
         json!({"name": "bytes", "type": "integer"}),
         json!({"name": "allocated_bytes", "type": "integer"}),
+        json!({"name": "exclusive_bytes", "type": "integer", "nullable": true, "description": "Allocated bytes that nothing outside the entry shares through clones, snapshots or hard links, so removing it frees at least these. Null when the filesystem or the owning tool does not tell, or when part of the entry cannot be read."}),
         json!({"name": "modified_unix", "type": "integer", "nullable": true}),
         json!({"name": "age_days", "type": "integer", "nullable": true}),
         json!({"name": "protected", "type": "boolean"}),
+        json!({"name": "protection_note", "type": "string", "nullable": true, "description": "Why the entry is unprotected although its age alone would protect it, such as an incremental compilation cache or a simulator runtime superseded by a newer one."}),
         json!({"name": "network_restore", "type": "boolean"}),
         json!({"name": "cleanable", "type": "boolean"}),
+        json!({"name": "scan_only_reason", "type": "string", "nullable": true, "description": "Why this entry is scan-only although its kind can be cleaned, such as the project file that pins a Rust toolchain or the running device that uses a simulator runtime."}),
     ]
 }

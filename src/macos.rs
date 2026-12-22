@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::env;
 use walkdir::WalkDir;
 
-use crate::catalog::{GlobalPath, valid_cachedir_tag};
+use crate::catalog::{GlobalPath, is_tagged_cache, touches_protected_data, valid_cachedir_tag};
 
 const LARGE_TEMP_WORKSPACE_BYTES: u64 = 100 * 1024 * 1024;
 const TEMP_WORKSPACE_CACHE_DEPTH: usize = 4;
@@ -102,7 +102,7 @@ fn tagged_caches_in_temporary_tree(root: &Path, owner: u64) -> Vec<PathBuf> {
             walker.skip_current_dir();
             continue;
         }
-        if valid_cachedir_tag(path) {
+        if is_tagged_cache(path) {
             caches.push(path.to_path_buf());
             walker.skip_current_dir();
         }
@@ -121,6 +121,7 @@ fn is_control_directory(path: &Path) -> bool {
 fn candidate(path: PathBuf, kind: &'static str, cleanable: bool, minimum_bytes: u64) -> GlobalPath {
     GlobalPath {
         path,
+        label: None,
         kind,
         ecosystem: "macos",
         network_restore: false,
@@ -155,6 +156,10 @@ fn valid_chrome_signing_clone_root(path: &Path, owner: u64) -> bool {
 }
 
 fn recognized_temporary_build_cache(path: &Path) -> bool {
+    looks_like_build_cache(path) && !touches_protected_data(path)
+}
+
+fn looks_like_build_cache(path: &Path) -> bool {
     if valid_cachedir_tag(path) || is_go_build_cache(path) || is_xcode_derived_data(path) {
         return true;
     }
@@ -313,6 +318,30 @@ mod tests {
             LARGE_TEMP_WORKSPACE_BYTES
         );
         assert!(paths.iter().all(|path| path.path != unrelated));
+    }
+
+    #[test]
+    fn a_rustup_home_in_temporary_storage_is_not_a_build_cache() {
+        const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
+        let fixture = tempdir().unwrap();
+        let private_tmp = fixture.path().join("private-tmp");
+        for home in ["rustup", "rust-build-cache", "work/rustup"] {
+            let home = private_tmp.join(home);
+            fs::create_dir_all(home.join("toolchains")).unwrap();
+            fs::write(home.join("settings.toml"), "").unwrap();
+            fs::write(home.join("CACHEDIR.TAG"), TAG).unwrap();
+        }
+        let control = private_tmp.join("work/tagged");
+        fs::create_dir_all(&control).unwrap();
+        fs::write(control.join("CACHEDIR.TAG"), TAG).unwrap();
+
+        let paths = temporary_paths_at(&private_tmp, &fixture.path().join("user"), fixture.path());
+        let cleanable: Vec<_> = paths
+            .iter()
+            .filter(|path| path.cleanable)
+            .map(|path| path.path.clone())
+            .collect();
+        assert_eq!(cleanable, [control.canonicalize().unwrap()]);
     }
 
     #[test]

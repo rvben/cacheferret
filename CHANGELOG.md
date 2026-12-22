@@ -6,11 +6,73 @@ All notable changes to CacheFerret are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.8](https://github.com/rvben/cacheferret/compare/v0.5.7...v0.5.8) - 2026-12-22
+
+### Changed
+
+- The text output of `scan` and `catalog` spells scopes `project` and `global`,
+  the way `--scope` and the JSON output do. Scripts that match the capitalized
+  names need to allow for it.
+
+### Fixed
+
+- **tui**: keep every footer, dialog and table readable at any size ([14afe4f](https://github.com/rvben/cacheferret/commit/14afe4fd9ab20fe9c06e00c449346feae03482f6))
+- use correct counts, scopes and totals in the command output ([626e462](https://github.com/rvben/cacheferret/commit/626e462592041811d8815a180ed9525aa370efe5))
+- say why simulator storage is kept and ask simctl for each list once ([9a51ac5](https://github.com/rvben/cacheferret/commit/9a51ac54ab8f7c19456c2458d2e592c9f0ef8afd))
+
+## [0.5.7](https://github.com/rvben/cacheferret/compare/v0.5.6...v0.5.7) - 2026-12-22
+
+### Changed
+
+- The text output of `scan` and `clean --dry-run` has a `FREES` column. Scripts
+  that split that output on tabs need to allow for it; JSON output only gains
+  fields.
+
 ### Added
 
-- rumdl lint caches (`.rumdl_cache`) and the mise metadata cache are now
-  recognized; rumdl caches were previously matched only through their
-  `CACHEDIR.TAG`.
+- show how much a deletion frees at the least ([4ab0292](https://github.com/rvben/cacheferret/commit/4ab02922738fe08e9afcfb16b4b28c18b76541df))
+- find more JavaScript, Python, Go and native build caches ([6a62ddc](https://github.com/rvben/cacheferret/commit/6a62ddcdc7b1168ea24b10a0841e1320411be22f))
+- find npx, Homebrew, Trivy and Hugging Face caches ([28a4d05](https://github.com/rvben/cacheferret/commit/28a4d0597adfceb4bc9f6ca558ebdd44c8b7147c))
+- split sizes by what can be deleted and explain warnings ([19c7de7](https://github.com/rvben/cacheferret/commit/19c7de729405bf0c796ec6f02f73663a24bb1c81))
+
+### Fixed
+
+- never delete scan-only caches from the interactive view ([9d55e35](https://github.com/rvben/cacheferret/commit/9d55e3514a6eb26cd9985f25d9d61db2d74fcab0))
+- ignore relative XDG_CACHE_HOME and XDG_DATA_HOME ([595d360](https://github.com/rvben/cacheferret/commit/595d360aa348abdcc5ce09a08547724bb73dc39f))
+- keep the unstaged changes that prek saves ([3be2e58](https://github.com/rvben/cacheferret/commit/3be2e584f4ff77239006ea33b00d21bbe3721e64))
+- **schema**: start every example with its command ([db538aa](https://github.com/rvben/cacheferret/commit/db538aabb299adc6040e7598ab40d0a39f872fc9))
+- keep Rust toolchains that projects pin and scan in parallel ([6c1247a](https://github.com/rvben/cacheferret/commit/6c1247a6b5699d17d7bde1c5efa32bb0ec882a4f))
+- release Cargo build locks as soon as a deletion ends ([2bb611c](https://github.com/rvben/cacheferret/commit/2bb611c7bd6cf10c7fb41a1c291df990611484f8))
+
+## [0.5.6](https://github.com/rvben/cacheferret/compare/v0.5.5...v0.5.6) - 2026-10-19
+
+### Added
+
+- clean Cargo incremental caches, superseded simulator runtimes and unused Docker images ([c9921eb](https://github.com/rvben/cacheferret/commit/c9921ebc0bd736caf603f130895368b75025d9f9))
+
+## [0.5.5](https://github.com/rvben/cacheferret/compare/v0.5.4...v0.5.5) - 2026-10-18
+
+### Fixed
+
+- **docker**: sync before trimming the Colima data disk ([afa9905](https://github.com/rvben/cacheferret/commit/afa9905d3eab683acf6598e1bd5a2eca2cfdc8cf))
+
+## [0.5.4](https://github.com/rvben/cacheferret/compare/v0.5.3...v0.5.4) - 2026-10-16
+
+### Added
+
+- **tui**: inspect Docker in the background and delete without remeasuring ([582b1ce](https://github.com/rvben/cacheferret/commit/582b1cedead54de55f60404508ede30509e09081))
+
+## [0.5.3](https://github.com/rvben/cacheferret/compare/v0.5.2...v0.5.3) - 2026-10-16
+
+### Added
+
+- **xcode**: offer unused simulator devices and runtimes and remove them with simctl ([c896bc2](https://github.com/rvben/cacheferret/commit/c896bc2bfde5beaab819f2de300bd913e5b0fe0c))
+- **rust**: offer unused rustup toolchains and remove them with rustup ([4c58836](https://github.com/rvben/cacheferret/commit/4c58836eded8e2cc0fec7264d7db546435b21d74))
+- **catalog**: add Xcode DeviceSupport symbol caches ([57e8c49](https://github.com/rvben/cacheferret/commit/57e8c49e01af31b2cf18753527667654c5382fda))
+
+### Fixed
+
+- **docker**: trim the Colima data disk after a build-cache prune ([2ce066b](https://github.com/rvben/cacheferret/commit/2ce066b26ba863b4a39e810c5891b0016e6d4dcc))
 
 ## [0.5.2](https://github.com/rvben/cacheferret/compare/v0.5.1...v0.5.2) - 2026-08-31
 

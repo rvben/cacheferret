@@ -5,16 +5,16 @@ mod snapshot;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io::{IsTerminal, Stdout};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use cacheferret::{
-    CacheCandidate, CacheScope, CleanReport, DiscoveredCache, DiscoveryEvent, DiscoveryOptions,
-    Error, NativeCleanReport, NativeDiagnostic, NativeReport, NativeResource, ScanReport,
-    ScopeFilter, clean_candidates, discover_with_progress_prioritized, format_bytes,
-    format_signed_bytes, inspect_docker, preview_docker_build_cache, prune_docker_build_cache,
-    refresh_candidate,
+    Breakdown, CacheCandidate, CacheScope, CleanReport, DiscoveredCache, DiscoveryEvent,
+    DiscoveryOptions, Error, NativeCleanReport, NativeDiagnostic, NativeReport, NativeResource,
+    ScanReport, ScopeFilter, breakdown, clean_candidates, discover_with_progress_prioritized,
+    exclusive_bytes, format_bytes, format_count, format_signed_bytes, inspect_docker, outermost,
+    preview_docker_build_cache, prune_docker_build_cache,
 };
 use crossterm::cursor;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -25,10 +25,9 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap,
-};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{Frame, Terminal};
 
 use self::snapshot::RememberedCache;
@@ -170,14 +169,30 @@ impl UiPreferences {
         if self.unicode { " · " } else { " | " }
     }
 
-    fn border(self) -> BorderType {
+    fn border(self) -> border::Set<'static> {
         if self.unicode {
-            BorderType::Rounded
+            border::ROUNDED
         } else {
-            BorderType::Plain
+            ASCII_BORDER
         }
     }
+
+    /// Marks a selected row, unlike any mark for a row that cannot be selected.
+    fn selected_marker(self) -> &'static str {
+        if self.unicode { "✓" } else { "+" }
+    }
 }
+
+const ASCII_BORDER: border::Set<'static> = border::Set {
+    top_left: "+",
+    top_right: "+",
+    bottom_left: "+",
+    bottom_right: "+",
+    vertical_left: "|",
+    vertical_right: "|",
+    horizontal_top: "-",
+    horizontal_bottom: "-",
+};
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -204,6 +219,15 @@ enum ViewScope {
 }
 
 impl ViewScope {
+    /// The view that shows everything a scan of `scope` finds.
+    fn of(scope: ScopeFilter) -> Self {
+        match scope {
+            ScopeFilter::All => Self::All,
+            ScopeFilter::Project => Self::Project,
+            ScopeFilter::Global => Self::Global,
+        }
+    }
+
     fn next(self) -> Self {
         match self {
             Self::All => Self::Project,
@@ -263,7 +287,7 @@ enum WorkerMessage {
     ScanFinished(Result<ScanReport, Error>),
     NativeInspected(NativeReport),
     Review {
-        candidates: Result<Vec<CacheCandidate>, Error>,
+        candidates: Vec<CacheCandidate>,
         native: Option<Result<NativeResource, NativeDiagnostic>>,
         confirmed: bool,
     },
@@ -288,12 +312,20 @@ struct App {
     visible: Vec<usize>,
     visible_measuring: Vec<usize>,
     native_resources: Vec<NativeResource>,
+    native_inspecting: bool,
+    native_status: Option<String>,
     visible_native: Vec<usize>,
     warnings: Vec<String>,
+    /// First row shown while the warnings are open.
+    open_warning: Option<usize>,
+    /// Sizes of the listed caches, brought up to date for each frame.
+    totals: Breakdown,
     scan_discovered: usize,
     scan_pending_paths: HashSet<PathBuf>,
     scan_measured_paths: HashSet<PathBuf>,
     refreshing: bool,
+    scan_active: bool,
+    removed_during_scan: HashSet<PathBuf>,
     cursor: usize,
     focus_user_owned: bool,
     query: String,
@@ -339,6 +371,7 @@ impl App {
             .map(|cache| (cache.path.clone(), cache))
             .collect::<HashMap<_, _>>();
         let mut app = Self {
+            view_scope: ViewScope::of(options.scope),
             options,
             phase: Phase::Scanning,
             candidates: Vec::new(),
@@ -347,21 +380,26 @@ impl App {
             visible: Vec::new(),
             visible_measuring: Vec::new(),
             native_resources: Vec::new(),
+            native_inspecting: false,
+            native_status: None,
             visible_native: Vec::new(),
             warnings: Vec::new(),
             scan_discovered: 0,
             scan_pending_paths: HashSet::new(),
             scan_measured_paths: HashSet::new(),
             refreshing: false,
+            scan_active: false,
+            removed_during_scan: HashSet::new(),
             cursor: 0,
             focus_user_owned: false,
             query: String::new(),
             editing_filter: false,
-            view_scope: ViewScope::All,
             sort: SortOrder::Size,
             selected: HashSet::new(),
             selected_native: HashSet::new(),
             show_help: false,
+            open_warning: None,
+            totals: Breakdown::default(),
             scan_started: Instant::now(),
             pending_delete: Vec::new(),
             pending_native: None,
@@ -387,6 +425,10 @@ impl App {
                 query.is_empty()
                     || candidate.kind.to_ascii_lowercase().contains(&query)
                     || candidate.ecosystem.to_ascii_lowercase().contains(&query)
+                    || candidate
+                        .label
+                        .as_ref()
+                        .is_some_and(|label| label.to_ascii_lowercase().contains(&query))
                     || candidate
                         .path
                         .to_string_lossy()
@@ -592,11 +634,20 @@ impl App {
             .collect()
     }
 
+    /// What deleting the selection acts on. A cache inside another selected one
+    /// goes with it.
+    fn selected_targets(&self) -> Vec<&CacheCandidate> {
+        outermost(
+            self.candidates
+                .iter()
+                .filter(|candidate| self.selected.contains(&candidate.path)),
+        )
+    }
+
     fn selected_bytes(&self) -> u64 {
         let filesystem: u64 = self
-            .candidates
-            .iter()
-            .filter(|candidate| self.selected.contains(&candidate.path))
+            .selected_targets()
+            .into_iter()
             .map(|candidate| candidate.bytes)
             .sum();
         let native: u64 = self
@@ -609,7 +660,52 @@ impl App {
     }
 
     fn selected_count(&self) -> usize {
-        self.selected.len() + self.selected_native.len()
+        self.selected_targets().len() + self.selected_native.len()
+    }
+
+    /// Show the next scope. A scan limited to one scope has no other to show.
+    fn cycle_scope(&mut self) {
+        let only = match self.options.scope {
+            ScopeFilter::All => {
+                self.focus_user_owned = true;
+                self.view_scope = self.view_scope.next();
+                self.cursor = 0;
+                self.rebuild_visible();
+                return;
+            }
+            ScopeFilter::Project => "project",
+            ScopeFilter::Global => "global",
+        };
+        self.toast = Some((format!("Only {only} caches were scanned"), Instant::now()));
+    }
+
+    /// What `d` does to the selection, or else to the focused item.
+    fn removal_verb(&self) -> &'static str {
+        if self.selected_count() > 0 {
+            removal_verb(!self.selected.is_empty(), !self.selected_native.is_empty())
+        } else {
+            let native = self.focused_native_index().is_some();
+            removal_verb(!native, native)
+        }
+    }
+
+    /// The `d` key with what it does, counting a selection that covers more
+    /// than the focused item.
+    fn removal_hint(&self) -> String {
+        let count = self.selected_count();
+        let focused_is_selected = self
+            .focused_index()
+            .is_some_and(|index| self.selected.contains(&self.candidates[index].path))
+            || self.focused_native_index().is_some_and(|index| {
+                self.selected_native
+                    .contains(&self.native_resources[index].kind)
+            });
+        let verb = self.removal_verb();
+        if count == 0 || (count == 1 && focused_is_selected) {
+            format!("d {verb}")
+        } else {
+            format!("d {verb} {count}")
+        }
     }
 
     fn selected_native_resource(&self) -> Option<NativeResource> {
@@ -623,10 +719,7 @@ impl App {
         if let Some(index) = self.focused_native_index() {
             let resource = &self.native_resources[index];
             if !resource.cleanable {
-                self.toast = Some((
-                    "This Docker resource is inspection-only".to_owned(),
-                    Instant::now(),
-                ));
+                self.toast = Some((inspection_only_message(resource).to_owned(), Instant::now()));
                 return;
             }
             if !self.selected_native.remove(&resource.kind) {
@@ -639,16 +732,36 @@ impl App {
             return;
         };
         let candidate = &self.candidates[index];
+        if !candidate.cleanable {
+            self.toast = Some((scan_only_message(candidate), Instant::now()));
+            return;
+        }
         if !self.selected.remove(&candidate.path) {
             self.selected.insert(candidate.path.clone());
-            if !candidate.cleanable {
-                self.toast = Some((
-                    "Selected scan-only cache; delete requires confirmation".to_owned(),
-                    Instant::now(),
-                ));
-            }
         }
         self.move_cursor(1);
+    }
+
+    fn candidate_is_current(&self, candidate: &CacheCandidate) -> bool {
+        !self.refreshing || self.scan_measured_paths.contains(&candidate.path)
+    }
+
+    /// Whether `Space` and `d` can act on the focused row.
+    fn focused_is_selectable(&self) -> bool {
+        self.focused_index().is_some_and(|index| {
+            let candidate = &self.candidates[index];
+            candidate.cleanable && self.candidate_is_current(candidate)
+        }) || self
+            .focused_native_index()
+            .is_some_and(|index| self.native_resources[index].cleanable)
+    }
+
+    fn browsing_phase(&self) -> Phase {
+        if self.scan_active {
+            Phase::Scanning
+        } else {
+            Phase::Ready
+        }
     }
 
     fn toggle_scanning_selection(&mut self) {
@@ -683,7 +796,7 @@ impl App {
             .visible
             .iter()
             .map(|index| &self.candidates[*index])
-            .filter(|candidate| candidate.cleanable)
+            .filter(|candidate| candidate.cleanable && self.candidate_is_current(candidate))
             .map(|candidate| candidate.path.clone())
             .collect();
         let visible_native: Vec<String> = self
@@ -720,6 +833,8 @@ impl App {
     fn begin_scan(&mut self, tx: &Sender<WorkerMessage>) {
         let focused = self.focused_key();
         self.phase = Phase::Scanning;
+        self.scan_active = true;
+        self.removed_during_scan.clear();
         self.scan_started = Instant::now();
         self.refreshing = !self.candidates.is_empty() || !self.remembered.is_empty();
         if !self.candidates.is_empty() {
@@ -755,12 +870,8 @@ impl App {
         self.error = None;
         self.toast = None;
         self.rebuild_visible_preserving(focused.as_ref());
-        if self.options.kinds.is_empty() && self.options.scope != ScopeFilter::Project {
-            let native_tx = tx.clone();
-            std::thread::spawn(move || {
-                let _ = native_tx.send(WorkerMessage::NativeInspected(inspect_docker()));
-            });
-        } else {
+        self.begin_native_inspection(tx);
+        if !self.options.kinds.is_empty() || self.options.scope == ScopeFilter::Project {
             self.native_resources.clear();
             self.visible_native.clear();
         }
@@ -780,7 +891,7 @@ impl App {
                 move |event| {
                     let message = match event {
                         DiscoveryEvent::Discovered(cache) => WorkerMessage::ScanDiscovered(cache),
-                        DiscoveryEvent::Measured(cache) => WorkerMessage::ScanMeasured(cache),
+                        DiscoveryEvent::Measured(cache) => WorkerMessage::ScanMeasured(*cache),
                         DiscoveryEvent::Skipped { path } => WorkerMessage::ScanSkipped(path),
                         DiscoveryEvent::Warning(warning) => WorkerMessage::ScanWarning(warning),
                     };
@@ -794,9 +905,27 @@ impl App {
         });
     }
 
+    fn begin_native_inspection(&mut self, tx: &Sender<WorkerMessage>) {
+        if self.native_inspecting
+            || !self.options.kinds.is_empty()
+            || self.options.scope == ScopeFilter::Project
+        {
+            return;
+        }
+        self.native_inspecting = true;
+        self.native_status = None;
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(WorkerMessage::NativeInspected(inspect_docker()));
+        });
+    }
+
     fn handle_worker(&mut self, message: WorkerMessage, tx: &Sender<WorkerMessage>) {
         match message {
             WorkerMessage::ScanDiscovered(cache) => {
+                if is_within(&cache.path, &self.removed_during_scan) {
+                    return;
+                }
                 let focused = self.focused_key();
                 if self.scan_pending_paths.insert(cache.path.clone()) {
                     self.scan_discovered += 1;
@@ -815,12 +944,19 @@ impl App {
                 }
             }
             WorkerMessage::ScanMeasured(candidate) => {
+                if is_within(&candidate.path, &self.removed_during_scan) {
+                    return;
+                }
                 let focused = self.focused_key();
                 self.scan_pending_paths.remove(&candidate.path);
                 self.scan_measured_paths.insert(candidate.path.clone());
                 self.remembered.remove(&candidate.path);
                 self.measuring
                     .retain(|pending| pending.path != candidate.path);
+                // A rescan can find that a selected cache is now in use.
+                if !candidate.cleanable {
+                    self.selected.remove(&candidate.path);
+                }
                 if let Some(current) = self
                     .candidates
                     .iter_mut()
@@ -842,47 +978,77 @@ impl App {
             WorkerMessage::ScanWarning(warning) => self.warnings.push(warning),
             WorkerMessage::ScanFinished(Ok(report)) => {
                 let focused = self.focused_key();
-                self.candidates = report.candidates;
+                self.scan_active = false;
+                self.candidates = report
+                    .candidates
+                    .into_iter()
+                    .filter(|candidate| !is_within(&candidate.path, &self.removed_during_scan))
+                    .collect();
                 self.measuring.clear();
                 self.remembered.clear();
                 self.scan_pending_paths.clear();
                 self.warnings = report.warnings;
-                self.phase = Phase::Ready;
+                if self.phase == Phase::Scanning {
+                    self.phase = Phase::Ready;
+                }
                 self.selected.retain(|path| {
                     self.candidates
                         .iter()
-                        .any(|candidate| candidate.path == *path)
+                        .any(|candidate| candidate.path == *path && candidate.cleanable)
                 });
                 self.rebuild_visible_preserving(focused.as_ref());
-                if self.candidates.is_empty() && self.native_resources.is_empty() {
+                if self.phase == Phase::Ready
+                    && self.candidates.is_empty()
+                    && self.native_resources.is_empty()
+                    && !self.native_inspecting
+                {
                     self.toast = Some((
-                        "No caches found — your disk is already tidy".to_owned(),
+                        "No caches found; your disk is already tidy".to_owned(),
                         Instant::now(),
                     ));
                 }
                 self.refreshing = false;
             }
             WorkerMessage::ScanFinished(Err(error)) => {
+                let focused = self.focused_key();
+                self.scan_active = false;
                 self.error = Some(error.to_string());
                 self.measuring.clear();
                 self.remembered.clear();
                 self.scan_pending_paths.clear();
-                if self.candidates.is_empty() && self.native_resources.is_empty() {
-                    self.phase = Phase::Failed;
-                } else {
-                    self.phase = Phase::Ready;
+                if self.phase == Phase::Scanning {
+                    self.phase = if self.candidates.is_empty() && self.native_resources.is_empty() {
+                        Phase::Failed
+                    } else {
+                        Phase::Ready
+                    };
+                }
+                if self.phase == Phase::Ready {
                     self.toast = Some((
                         if self.refreshing {
-                            format!("Refresh failed — showing previous results · {error}")
+                            format!("Refresh failed, showing previous results · {error}")
                         } else {
-                            format!("Scan stopped early — showing partial results · {error}")
+                            format!("Scan stopped early, showing partial results · {error}")
                         },
                         Instant::now(),
                     ));
                 }
                 self.refreshing = false;
+                self.rebuild_visible_preserving(focused.as_ref());
             }
             WorkerMessage::NativeInspected(report) => {
+                self.native_inspecting = false;
+                self.native_status = report.diagnostics.first().map(|diagnostic| {
+                    if diagnostic.kind == "timeout" {
+                        "Docker inspection timed out; r retry".to_owned()
+                    } else if !report.available && diagnostic.message.starts_with("Docker") {
+                        diagnostic.message.clone()
+                    } else if !report.available {
+                        format!("Docker: {}", diagnostic.message)
+                    } else {
+                        "Some Docker storage could not be read; r retry".to_owned()
+                    }
+                });
                 let focused = self.focused_key();
                 self.native_resources = report.resources;
                 self.selected_native.retain(|kind| {
@@ -895,23 +1061,8 @@ impl App {
                     self.phase = Phase::Ready;
                     self.toast = Some((
                         format!(
-                            "Filesystem scan failed — showing Docker storage · {}",
+                            "Filesystem scan failed, showing Docker storage · {}",
                             self.error.as_deref().unwrap_or("unknown scan error")
-                        ),
-                        Instant::now(),
-                    ));
-                } else if !report.available
-                    && let Some(diagnostic) = report.diagnostics.first()
-                {
-                    self.toast = Some((
-                        format!("Docker storage unavailable · {}", diagnostic.message),
-                        Instant::now(),
-                    ));
-                } else if !report.diagnostics.is_empty() {
-                    self.toast = Some((
-                        format!(
-                            "{} Docker storage rows could not be read",
-                            report.diagnostics.len()
                         ),
                         Instant::now(),
                     ));
@@ -925,14 +1076,14 @@ impl App {
                 }
             }
             WorkerMessage::Review {
-                candidates: Ok(candidates),
+                candidates,
                 native,
                 confirmed,
             } => {
                 let native = match native {
                     Some(Ok(resource)) => Some(resource),
                     Some(Err(diagnostic)) => {
-                        self.phase = Phase::Ready;
+                        self.phase = self.browsing_phase();
                         self.deleting.clear();
                         self.deleting_native = false;
                         self.toast = Some((
@@ -946,15 +1097,6 @@ impl App {
                     }
                     None => None,
                 };
-                for candidate in &candidates {
-                    if let Some(current) = self
-                        .candidates
-                        .iter_mut()
-                        .find(|current| current.path == candidate.path)
-                    {
-                        *current = candidate.clone();
-                    }
-                }
                 if let Some(resource) = &native
                     && let Some(current) = self
                         .native_resources
@@ -973,7 +1115,7 @@ impl App {
                 });
                 self.rebuild_visible();
                 if candidates.is_empty() && native.is_none() {
-                    self.phase = Phase::Ready;
+                    self.phase = self.browsing_phase();
                     self.deleting.clear();
                     self.deleting_native = false;
                     self.toast = Some((
@@ -990,24 +1132,18 @@ impl App {
                     self.phase = Phase::Confirming;
                 }
             }
-            WorkerMessage::Review {
-                candidates: Err(error),
-                ..
-            } => {
-                self.phase = Phase::Ready;
-                self.deleting.clear();
-                self.deleting_native = false;
-                self.toast = Some((
-                    format!("Cache changed; scan again · {error}"),
-                    Instant::now(),
-                ));
-            }
             WorkerMessage::Clean { filesystem, native } => {
                 let native = *native;
                 let cleaned: HashSet<PathBuf> = filesystem.cleaned_paths.iter().cloned().collect();
+                self.removed_during_scan.extend(cleaned.iter().cloned());
                 self.candidates
-                    .retain(|candidate| !cleaned.contains(&candidate.path));
-                self.selected.retain(|path| !cleaned.contains(path));
+                    .retain(|candidate| !is_within(&candidate.path, &cleaned));
+                self.measuring
+                    .retain(|candidate| !is_within(&candidate.path, &cleaned));
+                self.scan_pending_paths
+                    .retain(|path| !is_within(path, &cleaned));
+                self.remembered.retain(|path, _| !is_within(path, &cleaned));
+                self.selected.retain(|path| !is_within(path, &cleaned));
                 let native_message = match native {
                     Some(Ok(report)) => {
                         self.selected_native.remove(&report.kind);
@@ -1029,18 +1165,18 @@ impl App {
                                 )
                             )
                         } else {
-                            "Docker build cache already clean".to_owned()
+                            "Docker build cache is already clean".to_owned()
                         })
                     }
                     Some(Err(diagnostic)) => Some(format!(
-                        "Docker build-cache prune failed · {}",
+                        "Docker build cache prune failed · {}",
                         diagnostic.message
                     )),
                     None => None,
                 };
                 self.deleting.clear();
                 self.deleting_native = false;
-                self.phase = Phase::Ready;
+                self.phase = self.browsing_phase();
                 let message = match (filesystem.selected, native_message) {
                     (0, Some(native)) => native,
                     (_, Some(native)) => format!(
@@ -1070,8 +1206,7 @@ impl App {
                 let resource = self.native_resources[index].clone();
                 if !resource.cleanable {
                     self.toast = Some((
-                        "This Docker resource is inspection-only; no prune command was run"
-                            .to_owned(),
+                        inspection_only_message(&resource).to_owned(),
                         Instant::now(),
                     ));
                     return;
@@ -1080,14 +1215,17 @@ impl App {
                 Vec::new()
             } else {
                 let Some(index) = self.focused_index() else {
+                    let message = if self.focused_measuring_index().is_some() {
+                        "Wait for this cache to finish sizing before deleting it"
+                    } else {
+                        "No deletable caches in this view"
+                    };
+                    self.toast = Some((message.to_owned(), Instant::now()));
                     return;
                 };
                 let candidate = self.candidates[index].clone();
                 if !candidate.cleanable {
-                    self.toast = Some((
-                        "Select this scan-only cache with Space to override".to_owned(),
-                        Instant::now(),
-                    ));
+                    self.toast = Some((scan_only_message(&candidate), Instant::now()));
                     return;
                 }
                 vec![candidate]
@@ -1095,6 +1233,16 @@ impl App {
         } else {
             self.selected_candidates()
         };
+        if candidates
+            .iter()
+            .any(|candidate| !self.candidate_is_current(candidate))
+        {
+            self.toast = Some((
+                "Wait for selected caches to finish refreshing".to_owned(),
+                Instant::now(),
+            ));
+            return;
+        }
         if !candidates.is_empty() || native.is_some() {
             self.review_operation(candidates, native, false, tx);
         }
@@ -1102,7 +1250,7 @@ impl App {
 
     fn confirm_delete(&mut self, tx: &Sender<WorkerMessage>) {
         if self.pending_delete.is_empty() && self.pending_native.is_none() {
-            self.phase = Phase::Ready;
+            self.phase = self.browsing_phase();
             return;
         }
         let candidates = std::mem::take(&mut self.pending_delete);
@@ -1115,7 +1263,7 @@ impl App {
         self.pending_native = None;
         self.deleting.clear();
         self.deleting_native = false;
-        self.phase = Phase::Ready;
+        self.phase = self.browsing_phase();
     }
 
     fn review_operation(
@@ -1125,19 +1273,28 @@ impl App {
         confirmed: bool,
         tx: &Sender<WorkerMessage>,
     ) {
+        // Filesystem measurements already arrived with the visible rows. Only
+        // Docker needs a provider refresh; the cleaner validates paths at removal.
+        if native.is_none() {
+            self.handle_worker(
+                WorkerMessage::Review {
+                    candidates,
+                    native: None,
+                    confirmed,
+                },
+                tx,
+            );
+            return;
+        }
         self.phase = Phase::Reviewing;
         self.scan_started = Instant::now();
-        self.deleting = candidates
-            .iter()
+        self.deleting = outermost(&candidates)
+            .into_iter()
             .map(|candidate| candidate.path.clone())
             .collect();
         self.deleting_native = native.is_some();
         let tx = tx.clone();
         std::thread::spawn(move || {
-            let candidates = candidates
-                .iter()
-                .map(|candidate| refresh_candidate(candidate, RECENT_DAYS))
-                .collect();
             let native = native.map(|_| preview_docker_build_cache());
             let _ = tx.send(WorkerMessage::Review {
                 candidates,
@@ -1149,19 +1306,14 @@ impl App {
 
     fn delete_operation(
         &mut self,
-        mut candidates: Vec<CacheCandidate>,
+        candidates: Vec<CacheCandidate>,
         native: Option<NativeResource>,
         tx: &Sender<WorkerMessage>,
     ) {
-        for candidate in &mut candidates {
-            if !candidate.cleanable && self.selected.contains(&candidate.path) {
-                candidate.cleanable = true;
-            }
-        }
         self.phase = Phase::Cleaning;
         self.scan_started = Instant::now();
-        self.deleting = candidates
-            .iter()
+        self.deleting = outermost(&candidates)
+            .into_iter()
             .map(|candidate| candidate.path.clone())
             .collect();
         self.deleting_native = native.is_some();
@@ -1177,13 +1329,47 @@ impl App {
     }
 }
 
+/// Whether `path` is one of `directories` or lies inside one.
+fn is_within(path: &Path, directories: &HashSet<PathBuf>) -> bool {
+    path.ancestors()
+        .any(|ancestor| directories.contains(ancestor))
+}
+
+/// Why a scan-only cache can be neither selected nor deleted.
+fn scan_only_message(candidate: &CacheCandidate) -> String {
+    candidate.scan_only_reason.as_ref().map_or_else(
+        || "Scan-only: it may hold data that cannot be rebuilt".to_owned(),
+        |reason| format!("Kept: {reason}"),
+    )
+}
+
+/// Unused tagged images are removed from the CLI, where the confirmation can
+/// list every image; the toast says so instead of only refusing.
+fn inspection_only_message(resource: &NativeResource) -> &'static str {
+    if resource.kind == "docker-images" {
+        "Run cacheferret docker clean --unused-images instead"
+    } else {
+        "This Docker resource is inspection-only"
+    }
+}
+
+/// What removing storage is called: Docker prunes, files are deleted, and a
+/// mix of both is cleaned.
+fn removal_verb(files: bool, native: bool) -> &'static str {
+    match (files, native) {
+        (_, false) => "delete",
+        (false, true) => "prune",
+        (true, true) => "clean",
+    }
+}
+
 fn risk_reasons(candidate: &CacheCandidate) -> Vec<&'static str> {
     let mut reasons = Vec::new();
-    if !candidate.cleanable {
-        reasons.push("manual override");
-    }
     match candidate.age_days {
-        Some(days) if days < RECENT_DAYS => reasons.push("recent"),
+        // A note means the entry is safe to remove however recently it was used.
+        Some(days) if days < RECENT_DAYS && candidate.protection_note.is_none() => {
+            reasons.push("recent")
+        }
         None => reasons.push("unknown age"),
         _ => {}
     }
@@ -1212,25 +1398,21 @@ fn batch_risk_reasons(candidates: &[CacheCandidate]) -> Vec<&'static str> {
 }
 
 fn cleanup_message(report: &CleanReport) -> String {
-    if report.cleaned == 1 {
+    if report.cleaned > 0 {
+        let deleted = if report.cleaned == 1 {
+            "cache".to_owned()
+        } else {
+            format!("{} caches", report.cleaned)
+        };
         let mut message = format!(
-            "Deleted cache · {} apparent · {} allocated",
+            "Deleted {deleted} · {} apparent · {} allocated",
             format_bytes(report.apparent_bytes_removed),
             format_bytes(report.allocated_bytes_removed_estimate)
         );
         append_observed_delta(&mut message, report);
-        if report.skipped > 0 {
-            message.push_str(&format!(" · {} skipped", report.skipped));
+        if !report.deferred_paths.is_empty() {
+            message.push_str(" · removal not finished yet, size not counted");
         }
-        message
-    } else if report.cleaned > 1 {
-        let mut message = format!(
-            "Deleted {} caches · {} apparent · {} allocated",
-            report.cleaned,
-            format_bytes(report.apparent_bytes_removed),
-            format_bytes(report.allocated_bytes_removed_estimate)
-        );
-        append_observed_delta(&mut message, report);
         if report.skipped > 0 {
             message.push_str(&format!(" · {} skipped", report.skipped));
         }
@@ -1366,7 +1548,7 @@ fn handle_key(app: &mut App, key: KeyEvent, tx: &Sender<WorkerMessage>) {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         if app.phase == Phase::Cleaning {
             app.toast = Some((
-                "Deletion is in progress — wait for it to finish".to_owned(),
+                "Deletion is in progress; wait for it to finish".to_owned(),
                 Instant::now(),
             ));
         } else {
@@ -1405,10 +1587,22 @@ fn handle_key(app: &mut App, key: KeyEvent, tx: &Sender<WorkerMessage>) {
         }
         return;
     }
+    if let Some(first) = app.open_warning {
+        app.open_warning = match key.code {
+            KeyCode::Esc | KeyCode::Char('w' | 'q') => None,
+            KeyCode::Down | KeyCode::Char('j') => Some(first.saturating_add(1)),
+            KeyCode::Up | KeyCode::Char('k') => Some(first.saturating_sub(1)),
+            KeyCode::PageDown => Some(first.saturating_add(10)),
+            KeyCode::PageUp => Some(first.saturating_sub(10)),
+            _ => Some(first),
+        };
+        return;
+    }
     match app.phase {
         Phase::Scanning => match key.code {
             KeyCode::Char('q') | KeyCode::Esc => app.should_quit = true,
             KeyCode::Char('?') => app.show_help = true,
+            KeyCode::Char('w') => app.open_warning = Some(0),
             KeyCode::Char('/') => {
                 app.focus_user_owned = true;
                 app.editing_filter = true;
@@ -1425,12 +1619,7 @@ fn handle_key(app: &mut App, key: KeyEvent, tx: &Sender<WorkerMessage>) {
                 app.focus_user_owned = true;
                 app.cursor = app.visible_len().saturating_sub(1);
             }
-            KeyCode::Tab => {
-                app.focus_user_owned = true;
-                app.view_scope = app.view_scope.next();
-                app.cursor = 0;
-                app.rebuild_visible();
-            }
+            KeyCode::Tab => app.cycle_scope(),
             KeyCode::Char(' ') => app.toggle_scanning_selection(),
             KeyCode::Char('s') => {
                 app.focus_user_owned = true;
@@ -1438,13 +1627,9 @@ fn handle_key(app: &mut App, key: KeyEvent, tx: &Sender<WorkerMessage>) {
                 app.cursor = 0;
                 app.rebuild_visible();
             }
-            KeyCode::Char('a') | KeyCode::Char('d') => {
-                app.focus_user_owned = true;
-                app.toast = Some((
-                    "Finish sizing before batch selection or deletion".to_owned(),
-                    Instant::now(),
-                ));
-            }
+            KeyCode::Char('a') => app.toggle_visible_selection(),
+            KeyCode::Char('d') => app.begin_delete(tx),
+            KeyCode::Char('r') => app.begin_native_inspection(tx),
             _ => {}
         },
         Phase::Confirming => match key.code {
@@ -1461,6 +1646,7 @@ fn handle_key(app: &mut App, key: KeyEvent, tx: &Sender<WorkerMessage>) {
         Phase::Ready => match key.code {
             KeyCode::Char('q') => app.should_quit = true,
             KeyCode::Char('?') => app.show_help = true,
+            KeyCode::Char('w') => app.open_warning = Some(0),
             KeyCode::Char('/') => {
                 app.focus_user_owned = true;
                 app.editing_filter = true;
@@ -1483,12 +1669,7 @@ fn handle_key(app: &mut App, key: KeyEvent, tx: &Sender<WorkerMessage>) {
                 app.focus_user_owned = true;
                 app.cursor = app.visible_len().saturating_sub(1);
             }
-            KeyCode::Tab => {
-                app.focus_user_owned = true;
-                app.view_scope = app.view_scope.next();
-                app.cursor = 0;
-                app.rebuild_visible();
-            }
+            KeyCode::Tab => app.cycle_scope(),
             KeyCode::Char(' ') => app.toggle_focused_selection(),
             KeyCode::Char('a') => app.toggle_visible_selection(),
             KeyCode::Char('s') => {
@@ -1524,6 +1705,7 @@ fn render(frame: &mut Frame, app: &mut App) {
             Constraint::Length(2),
         ])
         .split(area);
+    app.totals = breakdown(&app.candidates, RECENT_DAYS);
     render_header(frame, sections[0], app);
     match app.phase {
         Phase::Scanning
@@ -1541,12 +1723,38 @@ fn render(frame: &mut Frame, app: &mut App) {
 
     if app.show_help {
         render_help(frame, area, app);
+    } else if let Some(first) = app.open_warning {
+        render_warnings(frame, area, app, first);
     } else if app.phase == Phase::Confirming {
         render_confirmation(frame, area, app);
     } else if app.phase == Phase::Reviewing {
         render_reviewing(frame, area, app);
     } else if app.phase == Phase::Cleaning {
         render_cleaning(frame, area, app);
+    }
+}
+
+/// Header columns taken by everything but the status word and the summary.
+const HEADER_PREFIX_WIDTH: usize = 23;
+
+/// Join `(rank, text)` parts in their given order, leaving out the parts with
+/// the highest rank until the line fits in `width` columns.
+fn fit_parts(mut parts: Vec<(u8, String)>, separator: &str, width: usize) -> String {
+    loop {
+        let line = parts
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join(separator);
+        if parts.len() <= 1 || line.chars().count() <= width {
+            return line;
+        }
+        let least = parts
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, (rank, _))| *rank)
+            .map_or(0, |(index, _)| index);
+        parts.remove(least);
     }
 }
 
@@ -1560,21 +1768,15 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         Phase::Failed => ("SCAN FAILED", palette.danger),
         _ => ("READY", palette.success),
     };
-    let total_bytes: u64 = app.candidates.iter().map(|candidate| candidate.bytes).sum();
     let native_reclaimable: u64 = app.native_resources.iter().fold(0_u64, |total, resource| {
         total.saturating_add(resource.reclaimable_bytes)
     });
-    let native_summary = if app.native_resources.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "  {}  Docker {} reclaimable",
-            app.ui.separator().trim(),
-            format_bytes(native_reclaimable)
-        )
-    };
+    // A narrow header only has room to say that there are warnings.
+    let narrow = area.width < 76;
     let summary = if app.phase == Phase::Scanning {
-        if app.refreshing {
+        if narrow {
+            String::new()
+        } else if app.refreshing {
             format!(
                 "{} shown  {}  {} refreshed  {}  {} sizing",
                 app.candidates.len() + app.measuring.len(),
@@ -1592,26 +1794,47 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
                 app.ui.separator().trim(),
                 app.scan_pending(),
                 app.ui.separator().trim(),
-                format_bytes(total_bytes)
+                format_bytes(app.totals.total_bytes())
             )
         }
     } else {
-        let warnings = if app.warnings.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "  {}  {} paths skipped",
-                app.ui.separator().trim(),
-                app.warnings.len()
-            )
-        };
-        format!(
-            "{} caches  {}  {} apparent{}{}",
-            app.candidates.len(),
-            app.ui.separator().trim(),
-            format_bytes(total_bytes),
-            native_summary,
-            warnings
+        // Most useful first; what does not fit is left out from the end.
+        let mut parts = vec![
+            (2, format_count(app.candidates.len(), "cache", "caches")),
+            (
+                3,
+                format!("{} apparent", format_bytes(app.totals.total_bytes())),
+            ),
+            (
+                0,
+                format!("{} cleanable", format_bytes(app.totals.cleanable_bytes)),
+            ),
+            (
+                4,
+                format!("{} recent", format_bytes(app.totals.protected_bytes)),
+            ),
+            (
+                5,
+                format!("{} scan-only", format_bytes(app.totals.scan_only_bytes)),
+            ),
+        ];
+        if !app.native_resources.is_empty() {
+            parts.push((
+                6,
+                format!("Docker {} reclaimable", format_bytes(native_reclaimable)),
+            ));
+        }
+        if !app.warnings.is_empty() {
+            let count = format_count(app.warnings.len(), "warning", "warnings");
+            parts.push((1, format!("{count} (w)")));
+        }
+        if narrow {
+            parts.retain(|(rank, _)| *rank == 1);
+        }
+        fit_parts(
+            parts,
+            &format!("  {}  ", app.ui.separator().trim()),
+            (area.width as usize).saturating_sub(HEADER_PREFIX_WIDTH + status.len()),
         )
     };
     let brand_marker = if app.ui.unicode { "  ◉ " } else { "  o " };
@@ -1637,20 +1860,14 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
                 .fg(status_color)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(if area.width >= 76 { "   " } else { "" }),
-        Span::styled(
-            if area.width >= 76 {
-                summary
-            } else {
-                String::new()
-            },
-            Style::default().fg(palette.muted),
-        ),
+        Span::raw("   "),
+        Span::styled(summary, Style::default().fg(palette.muted)),
     ]);
     frame.render_widget(
         Paragraph::new(line).block(
             Block::default()
                 .borders(Borders::BOTTOM)
+                .border_set(app.ui.border())
                 .border_style(Style::default().fg(palette.surface_active))
                 .style(Style::default().bg(palette.bg)),
         ),
@@ -1678,22 +1895,128 @@ fn render_workspace(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
+/// The columns that fit the table. AGE and SCOPE, which the details pane also
+/// shows, are left out of narrow tables.
+struct TableColumns {
+    kind: u16,
+    age: bool,
+    scope: bool,
+    location: u16,
+    ui: UiPreferences,
+}
+
+impl TableColumns {
+    const MARKER: u16 = 2;
+    /// The longest size, "~1023.9 MiB".
+    const SIZE: u16 = 11;
+    const ROOMY_LOCATION: u16 = 36;
+    const AGE: u16 = 8;
+    const SCOPE: u16 = 9;
+
+    fn for_width(width: u16, longest_kind: usize, ui: UiPreferences) -> Self {
+        let (kind, age, scope) = match width {
+            0..76 => (14, false, false),
+            76..96 => (19, true, false),
+            _ => (19, true, true),
+        };
+        let mut columns = Self {
+            kind,
+            age,
+            scope,
+            location: 0,
+            ui,
+        };
+        // Two borders, the highlight symbol, and one space between columns.
+        let used = 4 + columns.widths().len() as u16 - 1
+            + Self::MARKER
+            + Self::SIZE
+            + kind
+            + if age { Self::AGE } else { 0 }
+            + if scope { Self::SCOPE } else { 0 };
+        columns.location = width.saturating_sub(used);
+        // A long kind takes only the space that a location can spare.
+        let missing = u16::try_from(longest_kind)
+            .unwrap_or(u16::MAX)
+            .saturating_sub(kind);
+        let extra = missing.min(columns.location.saturating_sub(Self::ROOMY_LOCATION));
+        columns.kind += extra;
+        columns.location -= extra;
+        columns
+    }
+
+    fn headers(&self) -> Vec<&'static str> {
+        self.fitting("", "ESTIMATE", "KIND", "AGE", "SCOPE", "LOCATION")
+    }
+
+    fn widths(&self) -> Vec<Constraint> {
+        self.fitting(
+            Constraint::Length(Self::MARKER),
+            Constraint::Length(Self::SIZE),
+            Constraint::Length(self.kind),
+            Constraint::Length(Self::AGE),
+            Constraint::Length(Self::SCOPE),
+            Constraint::Min(0),
+        )
+    }
+
+    /// The cells of one row. Text that does not fit loses its middle, because
+    /// the end of a path says the most.
+    fn cells(
+        &self,
+        marker: Cell<'static>,
+        size: Cell<'static>,
+        kind: &str,
+        age: String,
+        scope: &'static str,
+        location: &str,
+    ) -> Vec<Cell<'static>> {
+        let muted = Style::default().fg(self.ui.palette.muted);
+        self.fitting(
+            marker,
+            size,
+            Cell::from(truncate_middle(kind, self.kind as usize, self.ui.unicode)),
+            Cell::from(age).style(muted),
+            Cell::from(scope).style(muted),
+            Cell::from(truncate_middle(
+                location,
+                self.location as usize,
+                self.ui.unicode,
+            )),
+        )
+    }
+
+    fn fitting<T>(&self, marker: T, size: T, kind: T, age: T, scope: T, location: T) -> Vec<T> {
+        let mut columns = vec![marker, size, kind];
+        columns.extend(self.age.then_some(age));
+        columns.extend(self.scope.then_some(scope));
+        columns.push(location);
+        columns
+    }
+}
+
 fn render_table(frame: &mut Frame, area: Rect, app: &mut App) {
     let palette = app.ui.palette;
     let indices = &app.visible;
-    let compact = area.width < 76;
-    let medium = !compact && area.width < 96;
+    let longest_kind = indices
+        .iter()
+        .map(|index| app.candidates[*index].kind.len())
+        .chain(app.visible_measurements().map(|cache| cache.kind.len()))
+        .chain(
+            app.visible_native_resources()
+                .map(|native| native.kind.len()),
+        )
+        .max()
+        .unwrap_or(0);
+    let columns = TableColumns::for_width(area.width, longest_kind, app.ui);
     let mut rows: Vec<Row> = indices
         .iter()
         .map(|index| {
             let candidate = &app.candidates[*index];
             let is_selected = app.selected.contains(&candidate.path);
-            let current = app.phase != Phase::Scanning
-                || !app.refreshing
-                || app.scan_measured_paths.contains(&candidate.path);
+            let current = app.candidate_is_current(candidate);
             let marker = if is_selected {
                 Span::styled(
-                    if app.ui.unicode { "✓" } else { "x" },
+                    app.ui.selected_marker(),
                     Style::default()
                         .fg(palette.success)
                         .add_modifier(Modifier::BOLD),
@@ -1712,10 +2035,7 @@ fn render_table(frame: &mut Frame, area: Rect, app: &mut App) {
                 || "unknown".to_owned(),
                 |days| format!("{}{days}d", if current { "" } else { "~" }),
             );
-            let scope = match candidate.scope {
-                CacheScope::Project => "project",
-                CacheScope::Global => "global",
-            };
+            let scope = candidate.scope.as_str();
             let row_style = if !current {
                 Style::default().fg(palette.muted)
             } else if is_selected {
@@ -1733,32 +2053,14 @@ fn render_table(frame: &mut Frame, area: Rect, app: &mut App) {
                 format_bytes(candidate.bytes)
             ))
             .style(Style::default().fg(palette.accent));
-            let path = Cell::from(candidate.path.display().to_string());
-            let cells = if compact {
-                vec![
-                    Cell::from(marker),
-                    size,
-                    Cell::from(candidate.kind.clone()),
-                    path,
-                ]
-            } else if medium {
-                vec![
-                    Cell::from(marker),
-                    size,
-                    Cell::from(candidate.kind.clone()),
-                    Cell::from(age).style(Style::default().fg(palette.muted)),
-                    path,
-                ]
-            } else {
-                vec![
-                    Cell::from(marker),
-                    size,
-                    Cell::from(candidate.kind.clone()),
-                    Cell::from(age).style(Style::default().fg(palette.muted)),
-                    Cell::from(scope).style(Style::default().fg(palette.muted)),
-                    path,
-                ]
-            };
+            let cells = columns.cells(
+                Cell::from(marker),
+                size,
+                &candidate.kind,
+                age,
+                scope,
+                &candidate.display_name(),
+            );
             Row::new(cells).style(row_style)
         })
         .collect();
@@ -1779,11 +2081,7 @@ fn render_table(frame: &mut Frame, area: Rect, app: &mut App) {
             |previous| format!("~{}", format_bytes(previous.bytes)),
         ))
         .style(Style::default().fg(palette.info));
-        let path = Cell::from(cache.path.display().to_string());
-        let scope = match cache.scope {
-            CacheScope::Project => "project",
-            CacheScope::Global => "global",
-        };
+        let scope = cache.scope.as_str();
         let age = remembered.and_then(RememberedCache::age_days).map_or_else(
             || {
                 if app.ui.unicode {
@@ -1794,33 +2092,21 @@ fn render_table(frame: &mut Frame, area: Rect, app: &mut App) {
             },
             |days| format!("~{days}d"),
         );
-        let cells = if compact {
-            vec![marker, size, Cell::from(cache.kind.clone()), path]
-        } else if medium {
-            vec![
-                marker,
-                size,
-                Cell::from(cache.kind.clone()),
-                Cell::from(age.clone()).style(Style::default().fg(palette.muted)),
-                path,
-            ]
-        } else {
-            vec![
-                marker,
-                size,
-                Cell::from(cache.kind.clone()),
-                Cell::from(age).style(Style::default().fg(palette.muted)),
-                Cell::from(scope).style(Style::default().fg(palette.muted)),
-                path,
-            ]
-        };
+        let cells = columns.cells(
+            marker,
+            size,
+            &cache.kind,
+            age,
+            scope,
+            &cache.path.display().to_string(),
+        );
         Row::new(cells).style(Style::default().fg(palette.muted))
     }));
     rows.extend(app.visible_native_resources().map(|resource| {
         let is_selected = app.selected_native.contains(&resource.kind);
         let marker = Cell::from(Span::styled(
             if is_selected {
-                if app.ui.unicode { "✓" } else { "x" }
+                app.ui.selected_marker()
             } else if resource.cleanable {
                 " "
             } else if app.ui.unicode {
@@ -1837,31 +2123,14 @@ fn render_table(frame: &mut Frame, area: Rect, app: &mut App) {
         let size = Cell::from(format_bytes(resource.reclaimable_bytes))
             .style(Style::default().fg(palette.info));
         let age = if app.ui.unicode { "—" } else { "-" };
-        let cells = if compact {
-            vec![
-                marker,
-                size,
-                Cell::from(resource.kind.clone()),
-                Cell::from(resource.label.clone()),
-            ]
-        } else if medium {
-            vec![
-                marker,
-                size,
-                Cell::from(resource.kind.clone()),
-                Cell::from(age).style(Style::default().fg(palette.muted)),
-                Cell::from(resource.label.clone()),
-            ]
-        } else {
-            vec![
-                marker,
-                size,
-                Cell::from(resource.kind.clone()),
-                Cell::from(age).style(Style::default().fg(palette.muted)),
-                Cell::from("daemon").style(Style::default().fg(palette.muted)),
-                Cell::from(resource.label.clone()),
-            ]
-        };
+        let cells = columns.cells(
+            marker,
+            size,
+            &resource.kind,
+            age.to_owned(),
+            "daemon",
+            &resource.label,
+        );
         Row::new(cells).style(if is_selected {
             Style::default()
                 .fg(palette.text)
@@ -1896,54 +2165,20 @@ fn render_table(frame: &mut Frame, area: Rect, app: &mut App) {
             format!("{}filter: {}", app.ui.separator(), app.query)
         }
     );
-    let (headers, widths) = if compact {
-        (
-            vec!["", "ESTIMATE", "KIND", "LOCATION"],
-            vec![
-                Constraint::Length(2),
-                Constraint::Length(9),
-                Constraint::Length(14),
-                Constraint::Min(10),
-            ],
-        )
-    } else if medium {
-        (
-            vec!["", "ESTIMATE", "KIND", "AGE", "LOCATION"],
-            vec![
-                Constraint::Length(2),
-                Constraint::Length(10),
-                Constraint::Length(19),
-                Constraint::Length(8),
-                Constraint::Min(16),
-            ],
-        )
-    } else {
-        (
-            vec!["", "ESTIMATE", "KIND", "AGE", "SCOPE", "LOCATION"],
-            vec![
-                Constraint::Length(2),
-                Constraint::Length(10),
-                Constraint::Length(19),
-                Constraint::Length(8),
-                Constraint::Length(9),
-                Constraint::Min(16),
-            ],
-        )
-    };
-    let header = Row::new(headers)
+    let header = Row::new(columns.headers())
         .style(
             Style::default()
                 .fg(palette.muted)
                 .add_modifier(Modifier::BOLD),
         )
         .bottom_margin(1);
-    let table = Table::new(rows, widths)
+    let table = Table::new(rows, columns.widths())
         .header(header)
         .block(
             Block::default()
                 .title(title)
                 .borders(Borders::ALL)
-                .border_type(app.ui.border())
+                .border_set(app.ui.border())
                 .border_style(Style::default().fg(palette.surface_active))
                 .title_style(
                     Style::default()
@@ -1971,20 +2206,21 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App) {
     if let Some(index) = app.focused_measuring_index() {
         let cache = &app.measuring[index];
         let remembered = app.remembered.get(&cache.path);
-        let scope = match cache.scope {
-            CacheScope::Project => "project",
-            CacheScope::Global => "global",
-        };
-        let mut lines = vec![Line::from(Span::styled(
-            cache.path.display().to_string(),
-            Style::default()
-                .fg(palette.text)
-                .add_modifier(Modifier::BOLD),
-        ))];
-        if area.height >= 10 {
-            lines.push(Line::from(""));
-        }
+        let scope = cache.scope.as_str();
+        let mut lines = vec![
+            (
+                0,
+                Line::from(Span::styled(
+                    cache.path.display().to_string(),
+                    Style::default()
+                        .fg(palette.text)
+                        .add_modifier(Modifier::BOLD),
+                )),
+            ),
+            BLANK_ROW,
+        ];
         lines.push(labeled(
+            1,
             "Status",
             if remembered.is_some() {
                 "Refreshing previous measurement".to_owned()
@@ -1995,6 +2231,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App) {
         ));
         if let Some(previous) = remembered {
             lines.push(labeled(
+                2,
                 "Apparent",
                 format!(
                     "~{} from {}",
@@ -2003,53 +2240,52 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App) {
                 ),
                 palette,
             ));
-            if area.height >= 10 {
-                lines.push(labeled(
-                    "Allocated",
-                    format!(
-                        "~{} from previous scan",
-                        format_bytes(previous.allocated_bytes)
-                    ),
-                    palette,
-                ));
-            }
+            lines.push(labeled(
+                3,
+                "Allocated",
+                format!(
+                    "~{} from previous scan",
+                    format_bytes(previous.allocated_bytes)
+                ),
+                palette,
+            ));
         }
         lines.extend([
             labeled(
+                7,
                 "Type",
                 format!("{}{}{}", cache.ecosystem, app.ui.separator(), cache.kind),
                 palette,
             ),
-            labeled("Scope", scope.to_owned(), palette),
-            Line::from(vec![
-                Span::styled("Action   ", Style::default().fg(palette.muted)),
+            labeled(6, "Scope", scope.to_owned(), palette),
+            action_row(
                 Span::styled(
                     "Available when measurement finishes",
                     Style::default().fg(palette.muted),
                 ),
-            ]),
+                palette,
+            ),
         ]);
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .block(detail_block(" Inspect ", app.ui)),
-            area,
-        );
+        render_inspect(frame, area, app.ui, lines);
         return;
     }
     if let Some(index) = app.focused_native_index() {
         let resource = &app.native_resources[index];
-        let mut lines = vec![Line::from(Span::styled(
-            resource.label.clone(),
-            Style::default()
-                .fg(palette.text)
-                .add_modifier(Modifier::BOLD),
-        ))];
-        if area.height >= 10 {
-            lines.push(Line::from(""));
-        }
-        lines.push(labeled("Usage", format_bytes(resource.bytes), palette));
+        let mut lines = vec![
+            (
+                0,
+                Line::from(Span::styled(
+                    resource.label.clone(),
+                    Style::default()
+                        .fg(palette.text)
+                        .add_modifier(Modifier::BOLD),
+                )),
+            ),
+            BLANK_ROW,
+        ];
+        lines.push(labeled(2, "Usage", format_bytes(resource.bytes), palette));
         lines.push(labeled(
+            1,
             "Reclaim",
             format!(
                 "{} reported by Docker",
@@ -2058,6 +2294,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App) {
             palette,
         ));
         lines.push(labeled(
+            5,
             "Objects",
             format!(
                 "{} active of {} total",
@@ -2066,6 +2303,7 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App) {
             palette,
         ));
         lines.push(labeled(
+            7,
             "Type",
             format!(
                 "{}{}{}",
@@ -2075,37 +2313,24 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App) {
             ),
             palette,
         ));
-        if area.height >= 10 {
-            lines.push(labeled("Scope", "daemon".to_owned(), palette));
-        }
+        lines.push(labeled(6, "Scope", "daemon".to_owned(), palette));
         let selected = app.selected_native.contains(&resource.kind);
+        let separator = app.ui.separator();
+        let removal = app.removal_hint();
         let action = if resource.cleanable {
             if selected {
-                format!(
-                    "selected{}Space unselect{}d prune",
-                    app.ui.separator(),
-                    app.ui.separator()
-                )
-            } else if app.selected_count() > 0 {
-                format!(
-                    "Space select{}d clean {} selected",
-                    app.ui.separator(),
-                    app.selected_count()
-                )
+                format!("Selected{separator}Space unselect{separator}{removal}")
             } else {
-                format!("Space select{}d prune", app.ui.separator())
+                format!("Space select{separator}{removal}")
             }
         } else if app.selected_count() > 0 {
-            format!(
-                "Inspection only{}d cleans {} selected",
-                app.ui.separator(),
-                app.selected_count()
-            )
+            format!("Inspection only{separator}{removal}")
+        } else if resource.kind == "docker-images" {
+            "Inspection only; cacheferret docker clean --unused-images".to_owned()
         } else {
             "Inspection only".to_owned()
         };
-        lines.push(Line::from(vec![
-            Span::styled("Action   ", Style::default().fg(palette.muted)),
+        lines.push(action_row(
             Span::styled(
                 action,
                 Style::default().fg(if resource.cleanable {
@@ -2114,13 +2339,9 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App) {
                     palette.muted
                 }),
             ),
-        ]));
-        frame.render_widget(
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .block(detail_block(" Inspect ", app.ui)),
-            area,
-        );
+            palette,
+        ));
+        render_inspect(frame, area, app.ui, lines);
         return;
     }
     let Some(index) = app.focused_index() else {
@@ -2128,7 +2349,11 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App) {
             && app.measuring.is_empty()
             && app.native_resources.is_empty()
         {
-            "No caches found. Enjoy the breathing room.".to_owned()
+            if app.native_inspecting || app.native_status.is_some() {
+                "No filesystem caches found.".to_owned()
+            } else {
+                "No caches found. Enjoy the breathing room.".to_owned()
+            }
         } else {
             "No caches match this view. Press Esc to clear the filter.".to_owned()
         };
@@ -2143,51 +2368,45 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App) {
         return;
     };
     let candidate = &app.candidates[index];
-    let total: u64 = app.candidates.iter().map(|item| item.bytes).sum();
-    let percent = if total == 0 {
-        0
-    } else {
-        ((candidate.bytes as f64 / total as f64) * 100.0).round() as u64
-    };
+    let total = app.totals.total_bytes();
+    let share = share_text(candidate.bytes, total);
     let restore = if candidate.network_restore {
         "download required"
     } else {
         "local rebuild"
     };
+    let allocated = if candidate.cleanable {
+        format!(
+            "{}  {}  {}",
+            format_bytes(candidate.allocated_bytes),
+            app.ui.separator().trim(),
+            exclusive_bytes([candidate]).describe().map_or_else(
+                || "shared or cloned blocks may remain".to_owned(),
+                |frees| format!("deleting {frees}")
+            )
+        )
+    } else {
+        format_bytes(candidate.allocated_bytes)
+    };
     let selected = app.selected.contains(&candidate.path);
     let separator = app.ui.separator();
-    let action = if app.phase == Phase::Scanning {
-        let current = !app.refreshing || app.scan_measured_paths.contains(&candidate.path);
-        let value = if !current {
-            "Refreshing measurement".to_owned()
-        } else if !candidate.cleanable && !selected {
-            format!("Space override{separator}scan-only")
-        } else if selected {
-            format!("selected{separator}Space unselect{separator}delete when ready")
-        } else {
-            format!("Space select{separator}delete when ready")
-        };
+    let action = if !app.candidate_is_current(candidate) {
+        Span::styled("Refreshing measurement", Style::default().fg(palette.muted))
+    } else if !candidate.cleanable {
         Span::styled(
-            value,
-            Style::default().fg(if current {
-                palette.accent
+            if candidate.scan_only_reason.is_some() {
+                "Kept, cannot be deleted now"
             } else {
-                palette.muted
-            }),
-        )
-    } else if !candidate.cleanable && !selected {
-        Span::styled(
-            format!("Space override{separator}scan-only"),
+                "Scan-only, never deleted"
+            },
             Style::default().fg(palette.muted),
         )
     } else {
-        let value = match (selected, app.selected_count()) {
-            (true, 1) => format!("selected{separator}Space unselect{separator}d delete"),
-            (true, count) => {
-                format!("selected{separator}Space unselect{separator}d delete {count}")
-            }
-            (false, 0) => format!("Space select{separator}d delete"),
-            (false, count) => format!("Space select{separator}d delete {count}"),
+        let removal = app.removal_hint();
+        let value = if selected {
+            format!("Selected{separator}Space unselect{separator}{removal}")
+        } else {
+            format!("Space select{separator}{removal}")
         };
         Span::styled(
             value,
@@ -2196,42 +2415,43 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App) {
                 .add_modifier(Modifier::BOLD),
         )
     };
-    let mut lines = vec![Line::from(Span::styled(
-        candidate.path.display().to_string(),
-        Style::default()
-            .fg(palette.text)
-            .add_modifier(Modifier::BOLD),
-    ))];
-    if area.height >= 10 {
-        lines.push(Line::from(""));
+    let mut lines = vec![
+        (
+            0,
+            Line::from(Span::styled(
+                candidate.display_name(),
+                Style::default()
+                    .fg(palette.text)
+                    .add_modifier(Modifier::BOLD),
+            )),
+        ),
+        BLANK_ROW,
+    ];
+    if let Some(reason) = &candidate.scan_only_reason {
+        lines.push(labeled(1, "Kept", reason.clone(), palette));
     }
     lines.extend([
         labeled(
+            2,
             "Apparent",
             format!(
-                "{}  {}  {percent}% of total",
+                "{}  {}  {share} of total",
                 format_bytes(candidate.bytes),
                 app.ui.separator().trim()
             ),
             palette,
         ),
+        labeled(3, "Allocated", allocated, palette),
         labeled(
-            "Allocated",
-            format!(
-                "{}  {}  shared or cloned blocks may remain",
-                format_bytes(candidate.allocated_bytes),
-                app.ui.separator().trim()
-            ),
-            palette,
-        ),
-        labeled(
+            5,
             "Age",
             candidate
                 .age_days
-                .map_or_else(|| "unknown".to_owned(), |days| format!("{days} days")),
+                .map_or_else(|| "unknown".to_owned(), age_text),
             palette,
         ),
         labeled(
+            7,
             "Type",
             format!(
                 "{}{}{}",
@@ -2242,30 +2462,89 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App) {
             palette,
         ),
     ]);
-    if area.height >= 11
-        && let Some(description) = candidate_description(&candidate.kind)
-    {
-        lines.push(labeled("About", description.to_owned(), palette));
+    if let Some(description) = candidate_description(&candidate.kind) {
+        lines.push(labeled(6, "About", description.to_owned(), palette));
     }
-    lines.extend([
-        labeled("Restore", restore.to_owned(), palette),
-        Line::from(vec![
-            Span::styled("Action   ", Style::default().fg(palette.muted)),
-            action,
-        ]),
-    ]);
+    if candidate.cleanable
+        && let Some(note) = &candidate.protection_note
+    {
+        lines.push(labeled(4, "Safe", note.clone(), palette));
+    }
+    if candidate.cleanable {
+        lines.push(labeled(4, "Restore", restore.to_owned(), palette));
+    }
+    lines.push(action_row(action, palette));
+    render_inspect(frame, area, app.ui, lines);
+}
+
+/// One row of the details pane and its rank. When the pane is too short, the
+/// rows with the highest rank are left out first.
+type DetailRow = (u8, Line<'static>);
+
+/// Space below the name, the first thing to go.
+const BLANK_ROW: DetailRow = (
+    u8::MAX,
+    Line {
+        style: Style::new(),
+        alignment: None,
+        spans: Vec::new(),
+    },
+);
+
+/// Render the rows that fit, so the action is never cut off below the border.
+fn render_inspect(frame: &mut Frame, area: Rect, ui: UiPreferences, mut rows: Vec<DetailRow>) {
+    let block = detail_block(" Inspect ", ui);
+    let inner = block.inner(area);
+    let height =
+        |(_, line): &DetailRow| wrap_rows(&line.to_string(), inner.width.max(1) as usize).len();
+    while rows.iter().map(height).sum::<usize>() > inner.height as usize {
+        let Some((index, _)) = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, (rank, _))| *rank > 0)
+            .max_by_key(|(_, (rank, _))| *rank)
+        else {
+            break;
+        };
+        rows.remove(index);
+    }
+    let lines: Vec<Line> = rows.into_iter().map(|(_, line)| line).collect();
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .block(detail_block(" Inspect ", app.ui)),
+            .block(block),
         area,
     );
+}
+
+/// Part of the total. A cache that is not empty never reads as 0%, nor one of
+/// several as all of it.
+fn share_text(bytes: u64, total: u64) -> String {
+    if bytes == 0 || total == 0 {
+        return "0%".to_owned();
+    }
+    let percent = (bytes as f64 / total as f64) * 100.0;
+    if percent < 1.0 {
+        "<1%".to_owned()
+    } else if bytes < total && percent > 99.0 {
+        ">99%".to_owned()
+    } else {
+        format!("{}%", percent.round())
+    }
+}
+
+fn age_text(days: u64) -> String {
+    match days {
+        0 => "less than a day".to_owned(),
+        1 => "1 day".to_owned(),
+        _ => format!("{days} days"),
+    }
 }
 
 fn candidate_description(kind: &str) -> Option<&'static str> {
     match kind {
         "macos-chrome-signing-clones" => {
-            Some("APFS Chrome clones; shown size can exceed unique disk blocks")
+            Some("APFS clones of the installed app; they share most of their disk blocks")
         }
         "macos-temporary-build-cache" => Some("recognized rebuildable output under /private/tmp"),
         "macos-temporary-workspace" => {
@@ -2280,7 +2559,7 @@ fn detail_block(title: &'static str, ui: UiPreferences) -> Block<'static> {
     Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_type(ui.border())
+        .border_set(ui.border())
         .border_style(Style::default().fg(palette.surface_active))
         .title_style(
             Style::default()
@@ -2290,16 +2569,38 @@ fn detail_block(title: &'static str, ui: UiPreferences) -> Block<'static> {
         .style(Style::default().bg(palette.surface))
 }
 
-fn labeled(label: &'static str, value: String, palette: Palette) -> Line<'static> {
+fn labeled(rank: u8, label: &'static str, value: String, palette: Palette) -> DetailRow {
+    let value = Span::styled(value, Style::default().fg(palette.text));
+    (rank, label_line(label, value, palette))
+}
+
+/// What the keys do with the focused item, which every pane size shows.
+fn action_row(action: Span<'static>, palette: Palette) -> DetailRow {
+    (0, label_line("Action", action, palette))
+}
+
+fn label_line(label: &'static str, value: Span<'static>, palette: Palette) -> Line<'static> {
     Line::from(vec![
-        Span::styled(format!("{label:<9}"), Style::default().fg(palette.muted)),
-        Span::styled(value, Style::default().fg(palette.text)),
+        Span::styled(format!("{label:<10}"), Style::default().fg(palette.muted)),
+        value,
     ])
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     let palette = app.ui.palette;
     let content = if app.editing_filter {
+        let cursor = if app.ui.unicode { "█" } else { "_" };
+        // The end of a long filter is where the typing happens.
+        let mut query = format!("{}{cursor}", app.query);
+        while Span::raw(query.as_str()).width() + 10 > area.width as usize {
+            query.remove(0);
+        }
+        let room = (area.width as usize).saturating_sub(13 + Span::raw(query.as_str()).width());
+        let parts = ["Enter apply", "Esc close", "Ctrl+U clear"];
+        let hints = (1..=parts.len())
+            .rev()
+            .map(|count| parts[..count].join(app.ui.separator()))
+            .find(|hints| Span::raw(hints.as_str()).width() <= room);
         Line::from(vec![
             Span::styled(
                 " FILTER  ",
@@ -2308,16 +2609,9 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
                     .fg(palette.bg)
                     .add_modifier(Modifier::BOLD),
             ),
+            Span::styled(format!(" {query}"), Style::default().fg(palette.text)),
             Span::styled(
-                format!(" {}{}", app.query, if app.ui.unicode { "█" } else { "_" }),
-                Style::default().fg(palette.text),
-            ),
-            Span::styled(
-                if app.ui.unicode {
-                    "   Enter apply  ·  Esc close  ·  Ctrl+U clear"
-                } else {
-                    "   Enter apply  |  Esc close  |  Ctrl+U clear"
-                },
+                hints.map_or_else(String::new, |hints| format!("   {hints}")),
                 Style::default().fg(palette.muted),
             ),
         ])
@@ -2328,7 +2622,14 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
                     if app.ui.unicode { "  ●  " } else { "  *  " },
                     Style::default().fg(palette.info),
                 ),
-                Span::styled(message.clone(), Style::default().fg(palette.text)),
+                Span::styled(
+                    truncate_end(
+                        &message.replace(" · ", app.ui.separator()),
+                        area.width.saturating_sub(5) as usize,
+                        app.ui.unicode,
+                    ),
+                    Style::default().fg(palette.text),
+                ),
             ])
         } else {
             footer_shortcuts(app, area.width)
@@ -2336,8 +2637,33 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         footer_shortcuts(app, area.width)
     };
+    let mut lines = vec![content];
+    if app.view_scope != ViewScope::Project {
+        if app.native_inspecting {
+            lines.push(Line::from(Span::styled(
+                if app.ui.unicode {
+                    "  Checking Docker storage…"
+                } else {
+                    "  Checking Docker storage..."
+                },
+                Style::default().fg(palette.info),
+            )));
+        } else if let Some(status) = &app.native_status {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  {}",
+                    truncate_end(
+                        status,
+                        area.width.saturating_sub(2) as usize,
+                        app.ui.unicode
+                    )
+                ),
+                Style::default().fg(palette.muted),
+            )));
+        }
+    }
     frame.render_widget(
-        Paragraph::new(content)
+        Paragraph::new(lines)
             .style(Style::default().bg(palette.surface).fg(palette.text))
             .alignment(Alignment::Left),
         area,
@@ -2346,8 +2672,15 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
 
 fn footer_shortcuts(app: &App, width: u16) -> Line<'static> {
     let palette = app.ui.palette;
-    if app.phase == Phase::Scanning {
-        return scanning_shortcuts(app, width);
+    let covered = app.show_help || app.open_warning.is_some();
+    if covered
+        || matches!(
+            app.phase,
+            Phase::Confirming | Phase::Cleaning | Phase::Failed
+        )
+    {
+        // The dialog or message on screen names the keys that act.
+        return Line::default();
     }
     if app.phase == Phase::Reviewing {
         return Line::from(vec![
@@ -2361,122 +2694,49 @@ fn footer_shortcuts(app: &App, width: u16) -> Line<'static> {
             ),
         ]);
     }
-    if app.focused_native_index().is_some() {
-        let movement = if app.ui.unicode { "↑↓" } else { "jk" };
-        let mut spans = vec![key(movement, palette), hint("move", palette)];
-        let native_cleanable = app
-            .focused_native_index()
-            .is_some_and(|index| app.native_resources[index].cleanable);
-        if native_cleanable {
-            spans.extend([key("space", palette), hint("select", palette)]);
-        }
-        if app.selected_count() > 0 || native_cleanable {
-            spans.extend([key("d", palette), hint("clean", palette)]);
-        }
-        spans.extend([
-            key("/", palette),
-            hint("filter", palette),
-            key("tab", palette),
-            hint("scope", palette),
-        ]);
-        if width >= 110 {
-            spans.extend([
-                key("s", palette),
-                hint("sort", palette),
-                key("r", palette),
-                hint("rescan", palette),
-            ]);
-        }
-        spans.extend([key("?", palette), hint("help", palette)]);
-        return Line::from(spans);
-    }
-    if app.ui.unicode {
-        footer_shortcuts_for_width(app, "↑↓", width)
-    } else {
-        footer_shortcuts_for_width(app, "jk", width)
-    }
-}
-
-fn scanning_shortcuts(app: &App, width: u16) -> Line<'static> {
-    let palette = app.ui.palette;
-    let movement = if app.ui.unicode { "↑↓" } else { "jk" };
-    if app.visible_len() == 0 {
+    let scanning = app.phase == Phase::Scanning;
+    if scanning && app.visible_len() == 0 {
         return Line::from(vec![key("q", palette), hint("quit", palette)]);
     }
-    if width < 76 {
-        return Line::from(vec![
-            key(movement, palette),
-            hint("move", palette),
-            key("/", palette),
-            hint("filter", palette),
-            key("q", palette),
-            hint("quit", palette),
-        ]);
+    let selectable = app.focused_is_selectable();
+    // In display order, with a rank: the highest ranks go first when the
+    // window is too narrow for all of them.
+    let mut shortcuts = vec![(2, if app.ui.unicode { "↑↓" } else { "jk" }, "move")];
+    if selectable {
+        shortcuts.push((1, "space", "select"));
     }
-    let mut spans = vec![key(movement, palette), hint("move", palette)];
-    if app.focused_index().is_some()
-        || app
-            .focused_native_index()
-            .is_some_and(|index| app.native_resources[index].cleanable)
+    shortcuts.push((4, "a", "all"));
+    if selectable || app.selected_count() > 0 {
+        shortcuts.push((0, "d", app.removal_verb()));
+    }
+    shortcuts.extend([(3, "/", "filter")]);
+    if app.options.scope == ScopeFilter::All {
+        shortcuts.push((5, "tab", "scope"));
+    }
+    shortcuts.push((7, "s", "sort"));
+    if !scanning {
+        shortcuts.push((8, "r", "rescan"));
+    }
+    shortcuts.extend([(0, "?", "help"), (6, "q", "quit")]);
+    let shortcut_width =
+        |shortcut: &str, action: &str| Span::raw(shortcut).width() + Span::raw(action).width() + 3;
+    while shortcuts
+        .iter()
+        .map(|(_, shortcut, action)| shortcut_width(shortcut, action))
+        .sum::<usize>()
+        > width as usize
     {
-        spans.extend([key("space", palette), hint("select", palette)]);
+        let Some(least) = shortcuts.iter().map(|(rank, ..)| *rank).max() else {
+            break;
+        };
+        shortcuts.retain(|(rank, ..)| *rank != least);
     }
-    spans.extend([
-        key("/", palette),
-        hint("filter", palette),
-        key("tab", palette),
-        hint("scope", palette),
-    ]);
-    if width >= 110 {
-        spans.extend([key("s", palette), hint("sort", palette)]);
-    }
-    spans.extend([
-        key("?", palette),
-        hint("help", palette),
-        key("q", palette),
-        hint("quit", palette),
-    ]);
-    Line::from(spans)
-}
-
-fn footer_shortcuts_for_width(app: &App, movement: &'static str, width: u16) -> Line<'static> {
-    let palette = app.ui.palette;
-    if width < 76 {
-        return Line::from(vec![
-            key(movement, palette),
-            hint("move", palette),
-            key("space", palette),
-            hint("select", palette),
-            key("d", palette),
-            hint("delete", palette),
-            key("?", palette),
-            hint("help", palette),
-        ]);
-    }
-    let mut spans = vec![
-        key(movement, palette),
-        hint("move", palette),
-        key("space", palette),
-        hint("select", palette),
-        key("a", palette),
-        hint("all", palette),
-        key("d", palette),
-        hint("delete", palette),
-        key("/", palette),
-        hint("filter", palette),
-        key("tab", palette),
-        hint("scope", palette),
-    ];
-    if width >= 110 {
-        spans.extend([
-            key("s", palette),
-            hint("sort", palette),
-            key("r", palette),
-            hint("rescan", palette),
-        ]);
-    }
-    spans.extend([key("?", palette), hint("help", palette)]);
-    Line::from(spans)
+    Line::from(
+        shortcuts
+            .into_iter()
+            .flat_map(|(_, shortcut, action)| [key(shortcut, palette), hint(action, palette)])
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn key(value: &'static str, palette: Palette) -> Span<'static> {
@@ -2555,27 +2815,13 @@ fn render_error(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_reviewing(frame: &mut Frame, area: Rect, app: &App) {
-    let detail = if app.deleting_native && app.deleting.is_empty() {
-        "Refreshing Docker's build-cache estimate before prune".to_owned()
-    } else if app.deleting_native {
-        format!(
-            "Remeasuring {} filesystem caches and Docker build cache",
-            app.deleting.len()
-        )
-    } else if app.deleting.len() > 1 {
-        format!(
-            "Remeasuring {} selected caches before delete",
-            app.deleting.len()
-        )
-    } else {
-        "Remeasuring size and recent activity before delete".to_owned()
-    };
+    let detail = "Refreshing Docker's build cache estimate before pruning";
     render_progress_modal(
         frame,
         area,
         app,
         "Checking current cache state",
-        &detail,
+        detail,
         " Check ",
     );
 }
@@ -2585,7 +2831,7 @@ fn render_confirmation(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
     let palette = app.ui.palette;
-    let modal = centered_box(76, 11, area);
+    let width = centered_box(76, 1, area).width;
     let mut reasons = batch_risk_reasons(&app.pending_delete);
     if app.pending_native.is_some() {
         reasons.push("shared daemon");
@@ -2594,33 +2840,34 @@ fn render_confirmation(frame: &mut Frame, area: Rect, app: &App) {
         }
     }
     let reasons = reasons.join(app.ui.separator());
-    let bytes: u64 = app
-        .pending_delete
-        .iter()
-        .map(|candidate| candidate.bytes)
-        .sum();
-    let allocated_bytes: u64 = app
-        .pending_delete
+    let targets = outermost(&app.pending_delete);
+    let bytes: u64 = targets.iter().map(|candidate| candidate.bytes).sum();
+    let allocated_bytes: u64 = targets
         .iter()
         .map(|candidate| candidate.allocated_bytes)
         .sum();
-    let count = app.pending_delete.len();
+    let count = targets.len();
     let native_bytes = app
         .pending_native
         .as_ref()
         .map_or(0, |resource| resource.reclaimable_bytes);
+    let verb = removal_verb(count > 0, app.pending_native.is_some());
+    let title = match verb {
+        "clean" => " Confirm cleanup ".to_owned(),
+        _ => format!(" Confirm {verb} "),
+    };
     let (question, subject) = if count == 0 && app.pending_native.is_some() {
         (
             "Prune Docker build cache?".to_owned(),
             "Only ordinary build cache; images, containers, and volumes stay untouched".to_owned(),
         )
     } else if count == 1 && app.pending_native.is_none() {
-        let candidate = &app.pending_delete[0];
+        let candidate = targets[0];
         (
             format!("Delete {}?", candidate.kind),
             truncate_middle(
-                &candidate.path.display().to_string(),
-                modal.width.saturating_sub(6) as usize,
+                &candidate.display_name(),
+                width.saturating_sub(6) as usize,
                 app.ui.unicode,
             ),
         )
@@ -2636,72 +2883,78 @@ fn render_confirmation(frame: &mut Frame, area: Rect, app: &App) {
             "Every target is checked again immediately before cleanup".to_owned(),
         )
     };
+    let lines = vec![
+        Line::from(Span::styled(
+            question,
+            Style::default()
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(subject, Style::default().fg(palette.muted))),
+        Line::from(""),
+        Line::from(Span::styled(
+            if app.pending_native.is_some() && app.pending_delete.is_empty() {
+                format!("{} Docker reclaimable", format_bytes(native_bytes))
+            } else if app.pending_native.is_some() {
+                format!(
+                    "{} filesystem  {}  {} Docker reclaimable",
+                    format_bytes(bytes),
+                    app.ui.separator().trim(),
+                    format_bytes(native_bytes)
+                )
+            } else {
+                format!(
+                    "{} apparent  {}  {}",
+                    format_bytes(bytes),
+                    app.ui.separator().trim(),
+                    exclusive_bytes(targets.iter().copied())
+                        .describe()
+                        .unwrap_or_else(|| format!("{} allocated", format_bytes(allocated_bytes)))
+                )
+            },
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(reasons, Style::default().fg(palette.muted))),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                " d / y ",
+                Style::default()
+                    .bg(palette.accent)
+                    .fg(palette.bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" {verb}     "), Style::default().fg(palette.text)),
+            Span::styled(
+                " n / Esc ",
+                Style::default().bg(palette.surface_active).fg(palette.text),
+            ),
+            Span::styled(" cancel", Style::default().fg(palette.text)),
+        ]),
+    ];
+    let rows: usize = lines
+        .iter()
+        .map(|line: &Line| {
+            wrap_rows(&line.to_string(), width.saturating_sub(2).max(1) as usize).len()
+        })
+        .sum();
+    let modal = centered_box(76, rows as u16 + 2, area);
     frame.render_widget(Clear, modal);
     frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(Span::styled(
-                question,
-                Style::default()
-                    .fg(palette.text)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(subject, Style::default().fg(palette.muted))),
-            Line::from(""),
-            Line::from(vec![
-                Span::styled(
-                    if app.pending_native.is_some() && app.pending_delete.is_empty() {
-                        format!("{} Docker reclaimable", format_bytes(native_bytes))
-                    } else if app.pending_native.is_some() {
-                        format!(
-                            "{} filesystem  {}  {} Docker reclaimable",
-                            format_bytes(bytes),
-                            app.ui.separator().trim(),
-                            format_bytes(native_bytes)
-                        )
-                    } else {
-                        format!(
-                            "{} apparent  {}  {} allocated",
-                            format_bytes(bytes),
-                            app.ui.separator().trim(),
-                            format_bytes(allocated_bytes)
-                        )
-                    },
-                    Style::default()
-                        .fg(palette.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("  {}  {reasons}", app.ui.separator().trim()),
-                    Style::default().fg(palette.muted),
-                ),
-            ]),
-            Line::from(""),
-            Line::from(vec![
-                Span::styled(
-                    " d / y ",
-                    Style::default()
-                        .bg(palette.accent)
-                        .fg(palette.bg)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" clean     ", Style::default().fg(palette.text)),
-                Span::styled(
-                    " n / Esc ",
-                    Style::default().bg(palette.surface_active).fg(palette.text),
-                ),
-                Span::styled(" cancel", Style::default().fg(palette.text)),
-            ]),
-        ])
-        .alignment(Alignment::Center)
-        .block(
-            Block::default()
-                .title(" Confirm delete ")
-                .borders(Borders::ALL)
-                .border_type(app.ui.border())
-                .border_style(Style::default().fg(palette.accent))
-                .style(Style::default().bg(palette.surface).fg(palette.text)),
-        ),
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: true })
+            .alignment(Alignment::Center)
+            .block(
+                Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .border_set(app.ui.border())
+                    .border_style(Style::default().fg(palette.accent))
+                    .style(Style::default().bg(palette.surface).fg(palette.text)),
+            ),
         modal,
     );
 }
@@ -2716,8 +2969,8 @@ fn render_cleaning(frame: &mut Frame, area: Rect, app: &App) {
         "Docker build cache".into()
     } else if app.deleting_native {
         format!(
-            "{} filesystem caches + Docker build cache",
-            app.deleting.len()
+            "{} + Docker build cache",
+            format_count(app.deleting.len(), "filesystem cache", "filesystem caches")
         )
         .into()
     } else if app.deleting.len() > 1 {
@@ -2770,32 +3023,44 @@ fn render_progress_modal(
     );
 }
 
+/// Height at which the detailed shortcut guide fits.
+const HELP_HEIGHT: u16 = 17;
+
 fn render_help(frame: &mut Frame, area: Rect, app: &App) {
     let palette = app.ui.palette;
-    let modal = centered_box(78, 16, area);
+    let modal = centered_box(78, HELP_HEIGHT, area);
     frame.render_widget(Clear, modal);
-    let compact = modal.width < 72;
+    let compact = modal.width < 72 || modal.height < HELP_HEIGHT;
     let rows = if compact {
         [
             ("Up/Down j/k", "Move"),
             ("Space", "Select and move down"),
             ("a", "Select/unselect visible"),
-            ("d", "Clean selection or focused item"),
+            ("d", "Delete selection or focused item"),
             ("/", "Filter"),
             ("Tab", "Cycle scope"),
             ("s", "Cycle sort"),
+            ("w", "Show scan warnings"),
             ("r", "Scan again"),
             ("q / Ctrl+C", "Quit"),
         ]
     } else {
         [
-            ("↑ / ↓  j / k", "Move through caches"),
+            (
+                if app.ui.unicode {
+                    "↑ / ↓  j / k"
+                } else {
+                    "Up/Down j/k"
+                },
+                "Move through caches",
+            ),
             ("Space", "Select or unselect, then move down"),
             ("a", "Select or unselect all visible caches"),
-            ("d", "Clean selected storage, or the focused item"),
+            ("d", "Delete the selection, or the focused item"),
             ("/", "Filter by path, kind, or ecosystem"),
             ("Tab", "Cycle all, project, and global caches"),
             ("s", "Cycle size, age, and name sorting"),
+            ("w", "Show what the scan could not check"),
             ("r", "Scan again"),
             ("q / Ctrl+C", "Quit"),
         ]
@@ -2805,7 +3070,7 @@ fn render_help(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         vec![
             Line::from(Span::styled(
-                "Space builds a batch; d cleans it.",
+                "Space builds a batch; d deletes it.",
                 Style::default()
                     .fg(palette.text)
                     .add_modifier(Modifier::BOLD),
@@ -2828,11 +3093,11 @@ fn render_help(frame: &mut Frame, area: Rect, app: &App) {
     if !compact {
         lines.push(Line::from(Span::styled(
             if app.phase == Phase::Scanning {
-                "Sizing rows can be inspected; cleanup unlocks when measurement finishes."
+                "Measured caches can be deleted while the rest of the scan continues."
             } else if app.ui.unicode {
-                "× override · Docker build cache confirms · — other Docker rows inspect-only."
+                "× scan-only · — inspection-only · Docker build cache asks first"
             } else {
-                "x override | Docker build cache confirms | - other Docker rows inspect-only."
+                "x scan-only | - inspection-only | Docker build cache asks first"
             },
             Style::default().fg(palette.muted),
         )));
@@ -2846,11 +3111,84 @@ fn render_help(frame: &mut Frame, area: Rect, app: &App) {
             Block::default()
                 .title(" Keyboard ")
                 .borders(Borders::ALL)
-                .border_type(app.ui.border())
+                .border_set(app.ui.border())
                 .border_style(Style::default().fg(palette.info))
                 .style(Style::default().bg(palette.surface).fg(palette.text)),
         ),
         modal,
+    );
+}
+
+/// Split `text` into rows of at most `width` columns, at a space where the row
+/// has one. Nothing is dropped, so a path stays complete.
+fn wrap_rows(text: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    for character in text.chars() {
+        row.push(character);
+        while Span::raw(row.as_str()).width() > width && row.chars().count() > 1 {
+            let end = row
+                .trim_end()
+                .rfind(' ')
+                .map_or(row.len() - character.len_utf8(), |space| space + 1);
+            let rest = row.split_off(end);
+            rows.push(std::mem::replace(&mut row, rest));
+        }
+    }
+    rows.push(row);
+    rows
+}
+
+/// Show the warnings from row `first` on, and keep that row in range.
+fn render_warnings(frame: &mut Frame, area: Rect, app: &mut App, first: usize) {
+    let palette = app.ui.palette;
+    let modal = centered_box(100, 20, area);
+    frame.render_widget(Clear, modal);
+    let block = Block::default()
+        .title(format!(" Warnings ({}) ", app.warnings.len()))
+        .borders(Borders::ALL)
+        .border_set(app.ui.border())
+        .border_style(Style::default().fg(palette.info))
+        .style(Style::default().bg(palette.surface).fg(palette.text));
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(block.inner(modal));
+    frame.render_widget(block, modal);
+    let lines: Vec<Line> = if app.warnings.is_empty() {
+        vec![Line::from(if app.phase == Phase::Scanning {
+            "No warnings so far."
+        } else {
+            "The scan had no warnings."
+        })]
+    } else {
+        let width = sections[0].width as usize;
+        let height = sections[0].height as usize;
+        let mut rows: Vec<Line> = Vec::new();
+        for (warning, number) in app.warnings.iter().zip(1..) {
+            let number = format!("{number}. ");
+            for (index, row) in wrap_rows(&format!("{number}{warning}"), width)
+                .into_iter()
+                .enumerate()
+            {
+                rows.push(match row.strip_prefix(&number) {
+                    Some(text) if index == 0 => Line::from(vec![
+                        Span::styled(number.clone(), Style::default().fg(palette.muted)),
+                        Span::raw(text.to_owned()),
+                    ]),
+                    _ => Line::from(row),
+                });
+            }
+        }
+        let first = first.min(rows.len().saturating_sub(height));
+        app.open_warning = Some(first);
+        rows.into_iter().skip(first).take(height).collect()
+    };
+    frame.render_widget(Paragraph::new(lines), sections[0]);
+    frame.render_widget(
+        Paragraph::new(format!("j/k move{}Esc close", app.ui.separator()))
+            .style(Style::default().fg(palette.info)),
+        sections[1],
     );
 }
 
@@ -2888,6 +3226,16 @@ fn progress_glyph(app: &App) -> &'static str {
     }
     let frames = ["◐", "◓", "◑", "◒"];
     frames[(app.scan_started.elapsed().as_millis() / 120) as usize % frames.len()]
+}
+
+fn truncate_end(value: &str, max_chars: usize, unicode: bool) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_owned();
+    }
+    let marker = if unicode { "…" } else { "..." };
+    let kept = max_chars.saturating_sub(marker.chars().count());
+    let start: String = value.chars().take(kept).collect();
+    format!("{}{marker}", start.trim_end())
 }
 
 fn truncate_middle(value: &str, max_chars: usize, unicode: bool) -> String {
@@ -3029,6 +3377,17 @@ mod tests {
         (temp, target, app)
     }
 
+    #[test]
+    fn the_filter_matches_the_label_shown_for_native_rows() {
+        let (_temp, _target, mut app) = project_app();
+        app.candidates[0].label = Some("iPhone 17 Pro (iOS 26.5)".to_owned());
+        for (query, expected) in [("iphone 17 pro", 1), ("IOS 26.5", 1), ("ipad", 0)] {
+            app.query = query.to_owned();
+            app.rebuild_visible();
+            assert_eq!(app.visible.len(), expected, "{query}");
+        }
+    }
+
     fn two_project_app() -> (tempfile::TempDir, Vec<PathBuf>, App) {
         let temp = tempdir().unwrap();
         let mut targets = Vec::new();
@@ -3154,6 +3513,9 @@ mod tests {
             &tx,
         );
         assert!(app.selected.is_empty());
+        app.begin_delete(&tx);
+        assert_eq!(app.phase, Phase::Scanning);
+        assert!(app.pending_delete.is_empty());
     }
 
     #[test]
@@ -3260,32 +3622,139 @@ mod tests {
     }
 
     #[test]
-    fn scanning_workspace_remains_keyboard_navigable_but_not_deletable() {
-        let (_temp, _target, mut app) = project_app();
+    fn measured_cache_can_be_deleted_before_scan_finishes_without_resurrection() {
+        let (_temp, target, mut app) = project_app();
         app.phase = Phase::Scanning;
-        app.refreshing = false;
-        let path = app.focused_path().unwrap();
-        app.scan_measured_paths.insert(path);
-        let (tx, _rx) = mpsc::channel();
+        app.scan_active = true;
+        let candidate = app.candidates[0].clone();
+        let (tx, rx) = mpsc::channel();
 
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
-            &tx,
-        );
-        assert_eq!(app.selected.len(), 1);
-
+        for width in [60, 80, 120] {
+            let output = render_text(&mut app, width, 24);
+            assert!(output.contains("d delete"), "{output}");
+            assert!(!output.contains("delete when ready"), "{output}");
+        }
         handle_key(
             &mut app,
             KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
             &tx,
         );
-        assert_eq!(app.phase, Phase::Scanning);
+        assert_eq!(app.phase, Phase::Confirming);
         assert!(
-            app.toast
-                .as_ref()
-                .is_some_and(|(message, _)| message.contains("Finish sizing"))
+            rx.try_recv().is_err(),
+            "confirmation needs no background measurement"
         );
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &tx,
+        );
+        assert_eq!(app.phase, Phase::Cleaning);
+        receive_worker(&mut app, &tx, &rx);
+        assert!(!target.exists());
+        assert_eq!(app.phase, Phase::Scanning);
+
+        app.handle_worker(
+            WorkerMessage::ScanDiscovered(discovered(candidate.path.clone())),
+            &tx,
+        );
+        app.handle_worker(WorkerMessage::ScanMeasured(candidate.clone()), &tx);
+        assert!(app.candidates.is_empty());
+        assert!(app.measuring.is_empty());
+        app.handle_worker(
+            WorkerMessage::ScanFinished(Ok(ScanReport {
+                candidates: vec![candidate],
+                warnings: Vec::new(),
+            })),
+            &tx,
+        );
+        assert_eq!(app.phase, Phase::Ready);
+        assert!(app.candidates.is_empty());
+    }
+
+    #[test]
+    fn scan_completion_does_not_dismiss_confirmation_or_cleanup() {
+        for finish_during_cleanup in [false, true] {
+            let (_temp, target, mut app) = project_app();
+            app.phase = Phase::Scanning;
+            app.scan_active = true;
+            let candidates = app.candidates.clone();
+            let (tx, rx) = mpsc::channel();
+            app.begin_delete(&tx);
+            if finish_during_cleanup {
+                app.confirm_delete(&tx);
+            }
+            let phase = app.phase;
+            app.handle_worker(
+                WorkerMessage::ScanFinished(Ok(ScanReport {
+                    candidates,
+                    warnings: Vec::new(),
+                })),
+                &tx,
+            );
+            assert_eq!(app.phase, phase);
+            if !finish_during_cleanup {
+                app.confirm_delete(&tx);
+            }
+            receive_worker(&mut app, &tx, &rx);
+            assert_eq!(app.phase, Phase::Ready);
+            assert!(!target.exists());
+            assert!(app.candidates.is_empty());
+        }
+    }
+
+    #[test]
+    fn scan_failure_does_not_dismiss_confirmation_and_cancel_resumes_scan() {
+        let (_temp, target, mut app) = project_app();
+        app.phase = Phase::Scanning;
+        app.scan_active = true;
+        let (tx, _rx) = mpsc::channel();
+        app.handle_worker(
+            WorkerMessage::ScanDiscovered(discovered(PathBuf::from("/work/sizing/target"))),
+            &tx,
+        );
+        app.begin_delete(&tx);
+        app.cancel_delete();
+        assert_eq!(app.phase, Phase::Scanning);
+        app.begin_delete(&tx);
+        app.handle_worker(
+            WorkerMessage::ScanFinished(Err(Error::InvalidPath {
+                path: PathBuf::from("/missing"),
+            })),
+            &tx,
+        );
+        assert_eq!(app.phase, Phase::Confirming);
+        assert!(render_text(&mut app, 80, 24).contains("Confirm delete"));
+        app.cancel_delete();
+        assert_eq!(app.phase, Phase::Ready);
+        assert!(target.exists());
+    }
+
+    #[test]
+    fn scanning_batch_selects_only_current_measurements() {
+        let (_temp, _targets, mut app) = two_project_app();
+        app.phase = Phase::Scanning;
+        app.scan_active = true;
+        app.refreshing = true;
+        let candidate = app.candidates[0].clone();
+        let (tx, _rx) = mpsc::channel();
+        app.begin_delete(&tx);
+        assert_eq!(app.phase, Phase::Scanning);
+        app.handle_worker(WorkerMessage::ScanMeasured(candidate.clone()), &tx);
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &tx,
+        );
+        assert_eq!(app.selected, HashSet::from([candidate.path.clone()]));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &tx,
+        );
+        assert_eq!(app.phase, Phase::Confirming);
+        assert_eq!(app.pending_delete.len(), 1);
+        assert_eq!(app.pending_delete[0].path, candidate.path);
     }
 
     #[test]
@@ -3396,8 +3865,6 @@ mod tests {
             KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
             &tx,
         );
-        assert_eq!(app.phase, Phase::Reviewing);
-        receive_worker(&mut app, &tx, &rx);
         assert_eq!(app.phase, Phase::Confirming);
         assert_eq!(app.pending_delete.len(), 2);
         assert!(render_text(&mut app, 80, 24).contains("Delete 2 selected caches?"));
@@ -3407,7 +3874,6 @@ mod tests {
             KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
             &tx,
         );
-        receive_worker(&mut app, &tx, &rx);
         assert_eq!(app.phase, Phase::Cleaning);
         receive_worker(&mut app, &tx, &rx);
 
@@ -3448,8 +3914,6 @@ mod tests {
             KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
             &tx,
         );
-        assert_eq!(app.phase, Phase::Reviewing);
-        receive_worker(&mut app, &tx, &rx);
         assert_eq!(app.phase, Phase::Confirming);
         handle_key(
             &mut app,
@@ -3463,15 +3927,12 @@ mod tests {
             KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
             &tx,
         );
-        receive_worker(&mut app, &tx, &rx);
         assert_eq!(app.phase, Phase::Confirming);
         handle_key(
             &mut app,
             KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
             &tx,
         );
-        assert_eq!(app.phase, Phase::Reviewing);
-        receive_worker(&mut app, &tx, &rx);
         assert_eq!(app.phase, Phase::Cleaning);
         receive_worker(&mut app, &tx, &rx);
 
@@ -3480,49 +3941,52 @@ mod tests {
     }
 
     #[test]
-    fn explicitly_selected_scan_only_cache_can_be_overridden() {
+    fn a_scan_only_cache_can_be_neither_selected_nor_deleted() {
         let (_temp, target, mut app) = project_app();
         app.candidates[0].cleanable = false;
-        let (tx, rx) = mpsc::channel();
 
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
-            &tx,
-        );
-        assert!(
-            app.selected.is_empty(),
-            "batch selection must not override policy"
-        );
-
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
-            &tx,
-        );
-        assert_eq!(app.selected.len(), 1);
-
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
-            &tx,
-        );
-        receive_worker(&mut app, &tx, &rx);
-        assert_eq!(app.phase, Phase::Confirming);
-        assert!(render_text(&mut app, 80, 24).contains("manual override"));
+        let output = render_text(&mut app, 140, 40);
+        assert!(output.contains("Scan-only, never deleted"), "{output}");
+        for key in [' ', 'a', 'd', 'y'] {
+            press(&mut app, KeyCode::Char(key));
+            assert!(app.selected.is_empty(), "{key:?} selected it");
+            assert_eq!(app.phase, Phase::Ready, "{key:?} started a deletion");
+        }
+        for key in [' ', 'd'] {
+            app.toast = None;
+            press(&mut app, KeyCode::Char(key));
+            let output = render_text(&mut app, 140, 40);
+            assert!(output.contains("cannot be rebuilt"), "{key:?}\n{output}");
+        }
         assert!(target.exists());
+    }
 
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
-            &tx,
-        );
-        receive_worker(&mut app, &tx, &rx);
-        assert_eq!(app.phase, Phase::Cleaning);
-        receive_worker(&mut app, &tx, &rx);
+    #[test]
+    fn a_rescan_unselects_a_cache_that_became_scan_only() {
+        let (tx, _rx) = mpsc::channel();
+        for finished in [false, true] {
+            let (_temp, target, mut app) = project_app();
+            press(&mut app, KeyCode::Char(' '));
+            assert_eq!(app.selected.len(), 1);
 
-        assert!(!target.exists());
-        assert_eq!(app.phase, Phase::Ready);
+            let mut candidate = app.candidates[0].clone();
+            candidate.cleanable = false;
+            candidate.scan_only_reason = Some("pinned by /p/rust-toolchain.toml".to_owned());
+            let message = if finished {
+                WorkerMessage::ScanFinished(Ok(ScanReport {
+                    candidates: vec![candidate],
+                    warnings: Vec::new(),
+                }))
+            } else {
+                WorkerMessage::ScanMeasured(candidate)
+            };
+            app.handle_worker(message, &tx);
+
+            assert!(app.selected.is_empty(), "finished: {finished}");
+            press(&mut app, KeyCode::Char('d'));
+            assert_eq!(app.phase, Phase::Ready);
+            assert!(target.exists());
+        }
     }
 
     #[test]
@@ -3556,8 +4020,6 @@ mod tests {
             KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
             &tx,
         );
-        assert_eq!(app.phase, Phase::Reviewing);
-        receive_worker(&mut app, &tx, &rx);
         assert_eq!(app.phase, Phase::Cleaning);
         receive_worker(&mut app, &tx, &rx);
 
@@ -3585,22 +4047,27 @@ mod tests {
     }
 
     #[test]
-    fn stale_safe_candidate_is_reclassified_before_delete() {
+    fn deletion_reuses_displayed_measurement_but_still_checks_ownership() {
         let (_temp, target, mut app) = project_app();
-        app.candidates[0].age_days = Some(30);
-        app.candidates[0].protected = false;
+        let measured_bytes = app.candidates[0].bytes;
+        fs::write(target.join("new-artifact"), [0_u8; 128]).unwrap();
         let (tx, rx) = mpsc::channel();
-
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
-            &tx,
-        );
-        receive_worker(&mut app, &tx, &rx);
-
+        app.begin_delete(&tx);
         assert_eq!(app.phase, Phase::Confirming);
-        assert_eq!(app.pending_delete[0].age_days, Some(0));
+        assert_eq!(app.pending_delete[0].bytes, measured_bytes);
+        assert!(rx.try_recv().is_err());
+        fs::remove_file(target.parent().unwrap().join("Cargo.toml")).unwrap();
+        app.confirm_delete(&tx);
+        assert_eq!(app.phase, Phase::Cleaning);
+        receive_worker(&mut app, &tx, &rx);
         assert!(target.exists());
+        assert!(
+            app.toast
+                .as_ref()
+                .unwrap()
+                .0
+                .contains("ownership markers disappeared")
+        );
     }
 
     #[test]
@@ -3656,6 +4123,58 @@ mod tests {
     }
 
     #[test]
+    fn a_protection_note_drops_the_recent_risk_and_shows_in_the_inspector() {
+        let (_temp, _target, mut app) = project_app();
+        let mut candidate = app.candidates[0].clone();
+        candidate.age_days = Some(0);
+        candidate.bytes = 1;
+        assert!(risk_reasons(&candidate).contains(&"recent"));
+
+        candidate.protection_note = Some("the next build recreates it".to_owned());
+        assert!(!risk_reasons(&candidate).contains(&"recent"));
+        candidate.age_days = None;
+        assert!(
+            risk_reasons(&candidate).contains(&"unknown age"),
+            "a note does not vouch for an unknown age"
+        );
+
+        app.candidates[0].protection_note = Some("the next build recreates it".to_owned());
+        let output = render_text(&mut app, 120, 30);
+        assert!(output.contains("the next build recreates"), "{output}");
+    }
+
+    #[test]
+    fn the_images_row_points_to_the_cli_removal() {
+        let resource = |kind: &str| NativeResource {
+            provider: "docker".to_owned(),
+            scope: "daemon".to_owned(),
+            kind: kind.to_owned(),
+            label: kind.to_owned(),
+            total_count: 1,
+            active_count: 0,
+            bytes: 1,
+            reclaimable_bytes: 1,
+            cleanable: false,
+        };
+        assert!(
+            inspection_only_message(&resource("docker-images"))
+                .contains("cacheferret docker clean --unused-images")
+        );
+        for message in
+            ["docker-images", "docker-volumes"].map(|kind| inspection_only_message(&resource(kind)))
+        {
+            assert!(
+                message.len() + 4 <= 58,
+                "fits the narrowest window: {message}"
+            );
+        }
+        assert_eq!(
+            inspection_only_message(&resource("docker-volumes")),
+            "This Docker resource is inspection-only"
+        );
+    }
+
+    #[test]
     fn minimum_size_confirmation_keeps_risk_and_controls_visible() {
         let (_temp, _target, mut app) = project_app();
         let mut candidate = app.candidates[0].clone();
@@ -3672,6 +4191,101 @@ mod tests {
         assert!(output.contains("recent"));
         assert!(output.contains("d / y"));
         assert!(output.contains("n / Esc"));
+    }
+
+    #[test]
+    fn pending_docker_inspection_stays_visible_without_blocking_filesystem_cleanup() {
+        let (_temp, target, mut app) = project_app();
+        app.options.scope = ScopeFilter::All;
+        app.view_scope = ViewScope::All;
+        app.native_inspecting = true;
+        app.phase = Phase::Scanning;
+        let candidates = app.candidates.clone();
+        let (tx, _rx) = mpsc::channel();
+        app.handle_worker(
+            WorkerMessage::ScanFinished(Ok(ScanReport {
+                candidates,
+                warnings: Vec::new(),
+            })),
+            &tx,
+        );
+
+        assert_eq!(app.phase, Phase::Ready);
+        for (width, height) in [(58, 16), (80, 24), (120, 30)] {
+            let output = render_text(&mut app, width, height);
+            assert!(output.contains("Checking Docker storage"), "{output}");
+            assert!(output.contains("d delete"), "{output}");
+        }
+        app.ui = UiPreferences::from_values(true, Some("dumb"), None, Some("C"), true, true);
+        let output = render_text(&mut app, 80, 24);
+        assert!(output.contains("Checking Docker storage..."), "{output}");
+        assert!(!output.contains('…'), "{output}");
+        app.begin_delete(&tx);
+        assert_eq!(app.phase, Phase::Confirming);
+        assert!(target.exists());
+    }
+
+    #[test]
+    fn pending_docker_inspection_does_not_claim_an_empty_disk() {
+        let mut app = test_app(options());
+        app.native_inspecting = true;
+        let (tx, _rx) = mpsc::channel();
+        app.handle_worker(
+            WorkerMessage::ScanFinished(Ok(ScanReport {
+                candidates: Vec::new(),
+                warnings: Vec::new(),
+            })),
+            &tx,
+        );
+        assert!(app.toast.is_none());
+        let output = render_text(&mut app, 80, 24);
+        assert!(output.contains("No filesystem caches found"), "{output}");
+        assert!(output.contains("Checking Docker storage"), "{output}");
+    }
+
+    #[test]
+    fn docker_timeout_stays_explicit_until_successful_retry() {
+        let (_temp, _target, mut app) = project_app();
+        app.options.scope = ScopeFilter::All;
+        app.view_scope = ViewScope::All;
+        app.native_inspecting = true;
+        let (tx, _rx) = mpsc::channel();
+        app.handle_worker(
+            WorkerMessage::NativeInspected(NativeReport {
+                provider: "docker".to_owned(),
+                available: false,
+                resources: Vec::new(),
+                diagnostics: vec![NativeDiagnostic {
+                    provider: "docker".to_owned(),
+                    kind: "timeout".to_owned(),
+                    message: "Docker storage inspection timed out after 60 seconds".to_owned(),
+                    retryable: true,
+                }],
+            }),
+            &tx,
+        );
+        assert!(!app.native_inspecting);
+        assert!(app.toast.is_none());
+        app.toast = None;
+        let output = render_text(&mut app, 58, 16);
+        assert!(
+            output.contains("Docker inspection timed out; r retry"),
+            "{output}"
+        );
+        assert!(!output.contains("Checking Docker storage"), "{output}");
+
+        app.native_inspecting = true;
+        app.handle_worker(
+            WorkerMessage::NativeInspected(NativeReport {
+                provider: "docker".to_owned(),
+                available: true,
+                resources: Vec::new(),
+                diagnostics: Vec::new(),
+            }),
+            &tx,
+        );
+        assert!(!app.native_inspecting);
+        assert!(app.native_status.is_none());
     }
 
     #[test]
@@ -3723,7 +4337,7 @@ mod tests {
         assert!(
             app.toast
                 .as_ref()
-                .is_some_and(|(message, _)| message.contains("no prune command was run"))
+                .is_some_and(|(message, _)| message.contains("docker clean --unused-images"))
         );
     }
 
@@ -3765,7 +4379,7 @@ mod tests {
 
         app.handle_worker(
             WorkerMessage::Review {
-                candidates: Ok(Vec::new()),
+                candidates: Vec::new(),
                 native: Some(Ok(resource)),
                 confirmed: false,
             },
@@ -3848,7 +4462,7 @@ mod tests {
             "Up/Down j/k",
             "Select and move down",
             "Select/unselect visible",
-            "Clean selection or focused item",
+            "Delete selection or focused item",
             "Cycle scope",
             "Cycle sort",
             "Press ? or Esc to close",
@@ -3881,5 +4495,547 @@ mod tests {
                 .all(|cell| cell.fg == Color::Reset && cell.bg == Color::Reset),
             "plain mode emitted terminal colors"
         );
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        let (tx, _rx) = mpsc::channel();
+        handle_key(app, KeyEvent::new(code, KeyModifiers::NONE), &tx);
+    }
+
+    #[test]
+    fn header_splits_the_total_and_drops_what_does_not_fit() {
+        let (_temp, _target, mut app) = project_app();
+        let mut scan_only = app.candidates[0].clone();
+        scan_only.path = PathBuf::from("/elsewhere/repository");
+        scan_only.bytes = 3 * 1024 * 1024;
+        scan_only.cleanable = false;
+        let mut old = scan_only.clone();
+        old.path = PathBuf::from("/elsewhere/old");
+        old.bytes = 5 * 1024 * 1024;
+        old.cleanable = true;
+        old.protected = false;
+        old.age_days = Some(30);
+        let mut recent = old.clone();
+        recent.path = PathBuf::from("/elsewhere/recent");
+        recent.bytes = 2 * 1024 * 1024;
+        recent.age_days = Some(1);
+        app.candidates = vec![scan_only, old, recent];
+        app.rebuild_visible();
+        app.warnings = vec!["one".to_owned(), "two".to_owned()];
+
+        let header = |app: &mut App, width| {
+            let text = render_text(app, width, 24);
+            text.lines().take(2).collect::<String>()
+        };
+        let wide = header(&mut app, 140);
+        for part in [
+            "3 caches",
+            "10.0 MiB apparent",
+            "5.0 MiB cleanable",
+            "2.0 MiB recent",
+            "3.0 MiB scan-only",
+            "2 warnings (w)",
+        ] {
+            assert!(wide.contains(part), "missing {part:?}\n{wide}");
+        }
+        let standard = header(&mut app, 80);
+        assert!(standard.contains("5.0 MiB cleanable"), "{standard}");
+        assert!(standard.contains("2 warnings (w)"), "{standard}");
+        assert!(!standard.contains("scan-only"), "{standard}");
+        let narrow = header(&mut app, 58);
+        assert!(narrow.contains("2 warnings (w)"), "{narrow}");
+        for width in 76..140 {
+            let line = header(&mut app, width);
+            let shown = line.trim_end();
+            assert!(
+                ["cleanable", "apparent", "recent", "scan-only", "(w)"]
+                    .iter()
+                    .any(|end| shown.trim_end_matches('─').trim_end().ends_with(end)),
+                "a part is cut off at width {width}: {shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_nested_cache_is_not_counted_twice_in_a_selection() {
+        let (_temp, _target, mut app) = project_app();
+        app.candidates[0].bytes = 5 * 1024 * 1024;
+        app.candidates[0].allocated_bytes = 6 * 1024 * 1024;
+        let mut inner = app.candidates[0].clone();
+        inner.path = inner.path.join("debug/incremental");
+        inner.bytes = 2 * 1024 * 1024;
+        inner.allocated_bytes = 2 * 1024 * 1024;
+        app.candidates[0].exclusive_bytes = Some(3 * 1024 * 1024);
+        inner.exclusive_bytes = Some(1024 * 1024);
+        app.candidates.push(inner);
+        app.rebuild_visible();
+
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.selected.len(), 2);
+        assert_eq!(app.selected_bytes(), 5 * 1024 * 1024);
+
+        app.pending_delete = app.selected_candidates();
+        app.phase = Phase::Confirming;
+        let modal = render_text(&mut app, 140, 40);
+        assert!(modal.contains("frees at least 3.0 MiB"), "{modal}");
+
+        app.pending_delete[0].exclusive_bytes = None;
+        let modal = render_text(&mut app, 140, 40);
+        assert!(modal.contains("6.0 MiB allocated"), "{modal}");
+        assert!(!modal.contains("8.0 MiB"), "{modal}");
+    }
+
+    #[test]
+    fn a_cache_goes_with_the_one_around_it() {
+        let (_temp, target, mut app) = project_app();
+        let target = target.canonicalize().unwrap();
+        let mut inner = app.candidates[0].clone();
+        inner.path = target.join("debug/incremental");
+        app.candidates.push(inner.clone());
+        app.rebuild_visible();
+        press(&mut app, KeyCode::Char('a'));
+
+        assert_eq!(app.selected.len(), 2);
+        let details = render_text(&mut app, 140, 40);
+        assert!(!details.contains("delete 2"), "{details}");
+        assert!(details.contains("1 selected"), "{details}");
+
+        app.pending_delete = app.selected_candidates();
+        app.phase = Phase::Confirming;
+        let modal = render_text(&mut app, 100, 30);
+        assert!(modal.contains("Delete cargo-target?"), "{modal}");
+
+        let filesystem = clean_candidates(&app.selected_candidates(), false);
+        assert_eq!(filesystem.cleaned_paths, [target]);
+        app.phase = Phase::Cleaning;
+        let (tx, _rx) = mpsc::channel();
+        app.handle_worker(
+            WorkerMessage::Clean {
+                filesystem,
+                native: Box::new(None),
+            },
+            &tx,
+        );
+        assert!(app.candidates.is_empty());
+        assert!(app.selected.is_empty());
+        app.handle_worker(WorkerMessage::ScanMeasured(inner), &tx);
+        assert!(app.candidates.is_empty(), "a late result came back");
+    }
+
+    #[test]
+    fn a_warning_longer_than_the_window_can_be_read_to_its_end() {
+        let mut app = test_app(options());
+        app.phase = Phase::Ready;
+        app.warnings = vec![format!("/{}: permission denied", "deep/".repeat(200))];
+        press(&mut app, KeyCode::Char('w'));
+        assert!(!render_text(&mut app, 58, 16).contains("permission denied"));
+        for _ in 0..10 {
+            press(&mut app, KeyCode::PageDown);
+            render_text(&mut app, 58, 16);
+        }
+        let end = render_text(&mut app, 58, 16);
+        assert!(end.contains("permission denied"), "{end}");
+    }
+
+    #[test]
+    fn wrapped_rows_keep_every_character_within_the_width() {
+        for text in [
+            "",
+            "a b",
+            "one two three four",
+            "/no/spaces/in/this/path",
+            "日本語のパス x",
+            "/aaa bbb界/file",
+        ] {
+            for width in 2..12 {
+                let rows = wrap_rows(text, width);
+                assert_eq!(rows.concat(), text);
+                for row in rows {
+                    assert!(
+                        Span::raw(row.trim_end()).width() <= width,
+                        "{row:?} at {width}"
+                    );
+                }
+            }
+        }
+        assert_eq!(wrap_rows("one two three", 8), ["one two ", "three"]);
+    }
+
+    #[test]
+    fn warnings_open_during_and_after_a_scan() {
+        let mut app = test_app(options());
+        app.warnings = (1..=40).map(|n| format!("reason number {n}")).collect();
+        for phase in [Phase::Scanning, Phase::Ready] {
+            app.phase = phase;
+            press(&mut app, KeyCode::Char('w'));
+            let open = render_text(&mut app, 58, 16);
+            assert!(open.contains("Warnings (40)"), "{open}");
+            assert!(open.contains("1. reason number 1 "), "{open}");
+            assert!(open.contains("Esc close"), "{open}");
+            for _ in 0..100 {
+                press(&mut app, KeyCode::Down);
+            }
+            let end = render_text(&mut app, 58, 16);
+            assert!(end.contains("40. reason number 40"), "{end}");
+            press(&mut app, KeyCode::Up);
+            assert!(render_text(&mut app, 58, 16).contains("39. reason number 39"));
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.should_quit);
+            assert!(!render_text(&mut app, 58, 16).contains("Warnings (40)"));
+        }
+
+        app.warnings.clear();
+        press(&mut app, KeyCode::Char('w'));
+        assert!(render_text(&mut app, 80, 24).contains("no warnings"));
+    }
+
+    #[test]
+    fn an_entry_in_use_names_the_reason_and_cannot_be_selected() {
+        let (_temp, target, mut app) = project_app();
+        app.candidates[0].cleanable = false;
+        app.candidates[0].scan_only_reason = Some("pinned by /p/rust-toolchain.toml".to_owned());
+
+        let output = render_text(&mut app, 140, 40);
+        assert!(output.contains("pinned by"), "{output}");
+        assert!(output.contains("Kept, cannot be deleted now"), "{output}");
+        assert!(!output.contains("Restore"), "{output}");
+        assert!(!output.contains("shared or cloned"), "{output}");
+        for key in [' ', 'a', 'd'] {
+            press(&mut app, KeyCode::Char(key));
+            assert!(app.selected.is_empty(), "{key:?} selected it");
+            assert_eq!(app.phase, Phase::Ready);
+        }
+        assert!(target.exists());
+    }
+
+    #[test]
+    fn details_keep_the_action_at_every_size_that_shows_them() {
+        let (_temp, _target, mut app) = project_app();
+        let candidate = &mut app.candidates[0];
+        candidate.kind = "xcode-simulator-runtime".to_owned();
+        candidate.age_days = Some(1);
+        candidate.protection_note =
+            Some("superseded by the newer runtime 26.5 of the same platform".to_owned());
+        for cleanable in [true, false] {
+            app.candidates[0].cleanable = cleanable;
+            app.candidates[0].scan_only_reason =
+                (!cleanable).then(|| "simulator device iPhone 17 Pro is booted".to_owned());
+            for (width, height) in [(80, 24), (100, 24), (110, 24), (140, 40)] {
+                let output = render_text(&mut app, width, height);
+                assert!(output.contains("Inspect"), "{width}x{height}\n{output}");
+                assert!(output.contains("Action"), "{width}x{height}\n{output}");
+                assert!(output.contains("Allocated "), "{width}x{height}\n{output}");
+                if !cleanable {
+                    assert!(output.contains("booted"), "{width}x{height}\n{output}");
+                    assert!(!output.contains("Safe"), "{width}x{height}\n{output}");
+                }
+            }
+        }
+        let tall = render_text(&mut app, 140, 40);
+        assert!(tall.contains("Age       1 day "), "{tall}");
+        assert!(tall.contains("xcode-simulator-runtime 1d"), "{tall}");
+    }
+
+    #[test]
+    fn a_location_that_does_not_fit_keeps_its_end() {
+        let (_temp, _target, mut app) = project_app();
+        app.candidates[0].path =
+            PathBuf::from(format!("/work/{}/service/target", "deep/".repeat(40)));
+        app.candidates[0].kind = "jetbrains-plugin-verifier-cache".to_owned();
+        for (width, height) in [(58, 16), (80, 24), (100, 24), (140, 40)] {
+            for unicode in [true, false] {
+                app.ui.unicode = unicode;
+                let output = render_text(&mut app, width, height);
+                let row = output.lines().find(|line| line.contains("64 B  ")).unwrap();
+                let edge = if unicode { "│" } else { "|" };
+                assert!(
+                    row.contains(&format!("vice/target{edge}")),
+                    "{width}x{height}\n{output}"
+                );
+                let marker = if unicode { "…" } else { "..." };
+                assert!(row.contains(marker), "{width}x{height}\n{output}");
+            }
+        }
+        let wide = render_text(&mut app, 200, 40);
+        assert!(wide.contains(" jetbrains-plugin-verifier-cache "), "{wide}");
+    }
+
+    #[test]
+    fn a_share_is_never_rounded_to_nothing_or_everything() {
+        for (bytes, total, expected) in [
+            (0, 0, "0%"),
+            (0, 9, "0%"),
+            (3, 24_000, "<1%"),
+            (1, 3, "33%"),
+            (23_999, 24_000, ">99%"),
+            (9, 9, "100%"),
+        ] {
+            assert_eq!(share_text(bytes, total), expected, "{bytes}/{total}");
+        }
+    }
+
+    #[test]
+    fn the_longest_size_fits_every_table() {
+        let (_temp, _target, mut app) = project_app();
+        app.candidates[0].bytes = 1024 * 1024 * 1024 - 100 * 1024;
+        for (width, height) in [(58, 16), (80, 24), (100, 24), (140, 40)] {
+            let output = render_text(&mut app, width, height);
+            assert!(
+                output.contains(" 1023.9 MiB  "),
+                "{width}x{height}\n{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_footer_message_that_does_not_fit_is_marked() {
+        let mut app = test_app(options());
+        app.phase = Phase::Ready;
+        app.native_inspecting = false;
+        app.native_status =
+            Some("Docker is not installed or is not available on PATH for this user".to_owned());
+        app.toast = Some(("word ".repeat(30), Instant::now()));
+        let output = render_text(&mut app, 58, 16);
+        for start in ["  Docker is not", "word word"] {
+            let line = output.lines().find(|line| line.contains(start)).unwrap();
+            assert!(line.trim_end().ends_with('…'), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_confirmation_shows_its_keys_on_the_last_row_at_every_size() {
+        let (_temp, _targets, mut app) = two_project_app();
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.phase, Phase::Confirming);
+        app.pending_delete[0].network_restore = true;
+        app.pending_delete[0].scope = CacheScope::Global;
+        for (width, height) in [(58, 16), (80, 24), (140, 40)] {
+            let output = render_text(&mut app, width, height);
+            let rows: Vec<&str> = output.lines().collect();
+            let title = rows
+                .iter()
+                .position(|row| row.contains("Confirm delete"))
+                .unwrap();
+            let keys = rows.iter().position(|row| row.contains("n / Esc")).unwrap();
+            assert!(keys > title, "{output}");
+            assert!(rows[keys + 1].contains("╰──"), "{output}");
+            assert!(output.contains("download restore"), "{output}");
+            assert!(output.contains("removal"), "{output}");
+        }
+    }
+
+    #[test]
+    fn ascii_mode_shows_no_other_glyphs_in_messages_and_help() {
+        let (_temp, _target, mut app) = project_app();
+        app.ui.unicode = false;
+        app.toast = Some(("Deleted cache · 64 B apparent".to_owned(), Instant::now()));
+        let output = render_text(&mut app, 100, 24);
+        assert!(output.contains("Deleted cache | 64 B apparent"), "{output}");
+        assert!(output.is_ascii(), "{output}");
+        app.toast = None;
+        app.selected.insert(app.candidates[0].path.clone());
+        let mut kept = app.candidates[0].clone();
+        kept.path = PathBuf::from("/elsewhere/kept");
+        kept.cleanable = false;
+        app.candidates.push(kept);
+        app.rebuild_visible();
+        let output = render_text(&mut app, 140, 40);
+        assert!(output.contains(" +  64 B "), "{output}");
+        assert!(output.contains(" x  64 B "), "{output}");
+        assert!(output.is_ascii(), "{output}");
+        app.show_help = true;
+        let output = render_text(&mut app, 140, 40);
+        assert!(output.contains("Up/Down"), "{output}");
+        assert!(output.is_ascii(), "{output}");
+    }
+
+    #[test]
+    fn the_footer_offers_only_keys_that_act_on_the_focused_row() {
+        let (_temp, targets, mut app) = two_project_app();
+        app.candidates[0].cleanable = false;
+        let focus = |app: &mut App, index: usize| {
+            let path = app.candidates[index].path.clone();
+            while app.focused_path().as_ref() != Some(&path) {
+                app.cursor = (app.cursor + 1) % app.candidates.len();
+            }
+        };
+        for phase in [Phase::Ready, Phase::Scanning] {
+            app.phase = phase;
+            focus(&mut app, 0);
+            let footer = |app: &mut App| {
+                let output = render_text(app, 120, 24);
+                output
+                    .lines()
+                    .rev()
+                    .find(|line| line.contains("move"))
+                    .unwrap()
+                    .to_owned()
+            };
+            let kept = footer(&mut app);
+            assert!(!kept.contains("select"), "{kept}");
+            assert!(!kept.contains("delete"), "{kept}");
+            focus(&mut app, 1);
+            let cleanable = footer(&mut app);
+            assert!(cleanable.contains("select"), "{cleanable}");
+            assert!(cleanable.contains("delete"), "{cleanable}");
+            focus(&mut app, 0);
+            app.selected.insert(app.candidates[1].path.clone());
+            let batch = footer(&mut app);
+            assert!(batch.contains("delete"), "{batch}");
+            app.selected.clear();
+        }
+        assert!(targets.iter().all(|target| target.exists()));
+    }
+
+    #[test]
+    fn the_footer_shows_only_whole_shortcuts_at_every_width() {
+        let (_temp, _targets, mut app) = two_project_app();
+        let line = |app: &App, width: u16| footer_shortcuts(app, width).to_string();
+        for unicode in [true, false] {
+            app.ui.unicode = unicode;
+            for phase in [Phase::Ready, Phase::Scanning] {
+                app.phase = phase;
+                let everything = line(&app, 200);
+                for width in 58..=200 {
+                    let shown = line(&app, width);
+                    assert!(
+                        Span::raw(shown.as_str()).width() <= width as usize,
+                        "{width}: {shown}"
+                    );
+                    assert!(shown.contains("  d delete"), "{width}: {shown}");
+                    assert!(shown.ends_with("  ? help") || shown.ends_with("  q quit"));
+                    let mut rest = everything.as_str();
+                    for shortcut in shown.split("  ").filter(|part| !part.is_empty()) {
+                        let at = rest.find(shortcut).unwrap_or_else(|| {
+                            panic!("{width}: {shortcut:?} is not a whole shortcut in {shown}")
+                        });
+                        rest = &rest[at + shortcut.len()..];
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_footer_names_no_keys_while_a_dialog_takes_them() {
+        let (_temp, _targets, mut app) = two_project_app();
+        app.phase = Phase::Ready;
+        assert!(footer_shortcuts(&app, 120).width() > 0);
+        app.show_help = true;
+        assert_eq!(footer_shortcuts(&app, 120).width(), 0);
+        app.show_help = false;
+        app.open_warning = Some(0);
+        assert_eq!(footer_shortcuts(&app, 120).width(), 0);
+        app.open_warning = None;
+        for phase in [Phase::Confirming, Phase::Cleaning, Phase::Failed] {
+            app.phase = phase;
+            assert_eq!(footer_shortcuts(&app, 120).width(), 0);
+        }
+    }
+
+    #[test]
+    fn a_scan_of_one_scope_is_titled_and_kept_that_way() {
+        for (scope, label) in [
+            (ScopeFilter::Project, "Project"),
+            (ScopeFilter::Global, "Global"),
+        ] {
+            let mut app = test_app(Options { scope, ..options() });
+            app.phase = Phase::Ready;
+            assert_eq!(app.view_scope.label(), label);
+            assert!(!footer_shortcuts(&app, 200).to_string().contains("tab"));
+            press(&mut app, KeyCode::Tab);
+            assert_eq!(app.view_scope.label(), label);
+            let (message, _) = app.toast.as_ref().unwrap();
+            assert_eq!(
+                message,
+                &format!("Only {} caches were scanned", label.to_lowercase())
+            );
+        }
+        let mut app = test_app(options());
+        app.phase = Phase::Ready;
+        assert_eq!(app.view_scope, ViewScope::All);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.view_scope, ViewScope::Project);
+    }
+
+    #[test]
+    fn typing_a_filter_keeps_the_cursor_and_whole_hints_visible() {
+        let mut app = test_app(options());
+        app.phase = Phase::Ready;
+        app.editing_filter = true;
+        for length in [0, 5, 12, 40, 90] {
+            app.query = format!("{}Z", "q".repeat(length));
+            let output = render_text(&mut app, 58, 16);
+            let line = output
+                .lines()
+                .rev()
+                .find(|line| line.contains("FILTER"))
+                .unwrap()
+                .trim_end();
+            assert!(line.contains("Z█"), "{line}");
+            assert!(
+                ["Z█", "apply", "close", "clear"]
+                    .iter()
+                    .any(|end| line.ends_with(end)),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn removal_is_named_after_what_it_removes() {
+        assert_eq!(removal_verb(true, false), "delete");
+        assert_eq!(removal_verb(false, true), "prune");
+        assert_eq!(removal_verb(true, true), "clean");
+
+        let (_temp, _targets, mut app) = two_project_app();
+        app.phase = Phase::Ready;
+        assert_eq!(app.removal_hint(), "d delete");
+        app.selected.insert(app.focused_path().unwrap());
+        assert_eq!(app.removal_hint(), "d delete");
+        app.selected_native.insert("docker-build-cache".to_owned());
+        assert_eq!(app.removal_hint(), "d clean 2");
+        app.selected.clear();
+        assert_eq!(app.removal_hint(), "d prune 1");
+    }
+
+    #[test]
+    fn deleting_in_an_empty_view_does_not_ask_to_wait_for_sizing() {
+        let mut app = test_app(options());
+        app.phase = Phase::Ready;
+        press(&mut app, KeyCode::Char('d'));
+        let (message, _) = app.toast.as_ref().unwrap();
+        assert_eq!(message, "No deletable caches in this view");
+    }
+
+    #[test]
+    fn help_keeps_its_closing_hint_at_every_size() {
+        let mut app = test_app(options());
+        app.phase = Phase::Ready;
+        app.show_help = true;
+        let output = render_text(&mut app, 140, 40);
+        assert!(output.contains("Docker build cache asks first"), "{output}");
+        for width in 72..=82 {
+            let output = render_text(&mut app, width, 24);
+            assert!(
+                !output.contains("scan-only") || output.contains("Docker build cache asks first"),
+                "{width}\n{output}"
+            );
+        }
+        for (width, height) in [(58, 16), (80, 16), (80, 18), (80, 19), (140, 40)] {
+            let output = render_text(&mut app, width, height);
+            for expected in ["Press ? or Esc to close", "Quit", "warnings"] {
+                let expected = if expected == "warnings" && output.contains("could not check") {
+                    "could not check"
+                } else {
+                    expected
+                };
+                assert!(
+                    output.contains(expected),
+                    "missing {expected:?} at {width}x{height}\n{output}"
+                );
+            }
+        }
     }
 }
