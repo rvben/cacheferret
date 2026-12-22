@@ -10,8 +10,8 @@ All notable changes to CacheFerret are documented here. The format follows
 
 ### Added
 
-- **catalog**: recognize pnpm metadata and Corepack caches (#2) ([b7adc74](https://github.com/rvben/cacheferret/commit/b7adc7480dbe390e190fb3c5286a30eb3117529b))
-- **catalog**: recognize rumdl and mise caches (#1) ([c56b00e](https://github.com/rvben/cacheferret/commit/c56b00e8f927b97144a133d6d32279ccca90650a))
+- **catalog**: recognize pnpm metadata and Corepack caches (#2) by [@simonvanlierde](https://github.com/simonvanlierde) ([b7adc74](https://github.com/rvben/cacheferret/commit/b7adc7480dbe390e190fb3c5286a30eb3117529b))
+- **catalog**: recognize rumdl and mise caches (#1) by [@simonvanlierde](https://github.com/simonvanlierde) ([c56b00e](https://github.com/rvben/cacheferret/commit/c56b00e8f927b97144a133d6d32279ccca90650a))
 
 ## [0.5.8](https://github.com/rvben/cacheferret/compare/v0.5.7...v0.5.8) - 2026-12-22
 
