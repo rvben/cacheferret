@@ -1177,9 +1177,26 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
         }
     }
 
+    paths.retain(|path| path.kind != "mise-cache" || !holds_mise_state(&path.path));
     let mut seen = HashSet::new();
     paths.retain(|path| seen.insert(path.path.clone()));
     paths
+}
+
+/// Whether mise keeps more than its cache in `path`. Its directories can be
+/// configured to be the same one, which then also holds the installed tools,
+/// the settings or the trust decisions.
+fn holds_mise_state(path: &Path) -> bool {
+    [
+        "config.toml",
+        "installs",
+        "plugins",
+        "shims",
+        "tracked-configs",
+        "trusted-configs",
+    ]
+    .iter()
+    .any(|name| path.join(name).exists())
 }
 
 fn safe_dynamic_global_path(variable: &str, path: &Path, home: Option<&Path>) -> bool {
@@ -1361,6 +1378,24 @@ mod tests {
             Path::new("/home/developer/.config"),
             Some(home)
         ));
+    }
+
+    #[test]
+    fn mise_state_next_to_its_cache_is_noticed() {
+        for state in [
+            "config.toml",
+            "installs",
+            "plugins",
+            "shims",
+            "tracked-configs",
+            "trusted-configs",
+        ] {
+            let mise = tempfile::tempdir().unwrap();
+            fs::create_dir(mise.path().join("node")).unwrap();
+            assert!(!holds_mise_state(mise.path()));
+            fs::create_dir(mise.path().join(state)).unwrap();
+            assert!(holds_mise_state(mise.path()), "{state}");
+        }
     }
 
     #[test]
