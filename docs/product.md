@@ -154,14 +154,12 @@ operation includes one or more risk signals in its current scan measurement:
 - modified within the last seven days;
 - apparent size of at least 1 GiB;
 - shared/global scope;
-- unknown modification age;
-- restoration that requires another package download; or
-- an individually selected scan-only item requiring a manual override.
+- unknown modification age; or
+- restoration that requires another package download.
 
-Scan-only entries remain excluded from focused deletion, visible-batch
-selection, and CLI cleanup. A user may select one individually with `Space`;
-that deliberate action permits deletion only after the prompt clearly names
-the manual override.
+Scan-only entries can be neither selected nor deleted, in the TUI or from the
+CLI. `Space` and `d` on one say why it is kept, and a rescan drops a selected
+entry that has become scan-only from the selection.
 
 Pressing `d` uses the measurements already displayed to decide whether to
 prompt, without another tree walk before the prompt or after confirmation.
@@ -221,9 +219,8 @@ In scope:
   simulator devices (`xcrun simctl delete`), and deletable Xcode simulator
   runtimes (`xcrun simctl runtime delete`). Each is re-inspected immediately
   before removal and refused when it is in use. A toolchain that a scanned
-  project pins stays listed as scan-only with the pin file as the reason, and it
-  has no manual override. A pin file that cannot be read protects every
-  toolchain.
+  project pins stays listed as scan-only with the pin file as the reason. A pin
+  file that cannot be read protects every toolchain.
 - One size split everywhere (TUI header, text, and JSON): cleanable now,
   protected as recent, and scan-only, adding up to the total.
 - Every scan warning readable where it is counted: `w` in the TUI, the text

@@ -663,20 +663,12 @@ impl App {
             return;
         };
         let candidate = &self.candidates[index];
-        if let Some(reason) = &candidate.scan_only_reason
-            && !self.selected.contains(&candidate.path)
-        {
-            self.toast = Some((format!("Kept: {reason}"), Instant::now()));
+        if !candidate.cleanable {
+            self.toast = Some((scan_only_message(candidate), Instant::now()));
             return;
         }
         if !self.selected.remove(&candidate.path) {
             self.selected.insert(candidate.path.clone());
-            if !candidate.cleanable {
-                self.toast = Some((
-                    "Selected scan-only cache; delete requires confirmation".to_owned(),
-                    Instant::now(),
-                ));
-            }
         }
         self.move_cursor(1);
     }
@@ -882,6 +874,10 @@ impl App {
                 self.remembered.remove(&candidate.path);
                 self.measuring
                     .retain(|pending| pending.path != candidate.path);
+                // A rescan can find that a selected cache is now in use.
+                if !candidate.cleanable {
+                    self.selected.remove(&candidate.path);
+                }
                 if let Some(current) = self
                     .candidates
                     .iter_mut()
@@ -919,7 +915,7 @@ impl App {
                 self.selected.retain(|path| {
                     self.candidates
                         .iter()
-                        .any(|candidate| candidate.path == *path)
+                        .any(|candidate| candidate.path == *path && candidate.cleanable)
                 });
                 self.rebuild_visible_preserving(focused.as_ref());
                 if self.phase == Phase::Ready
@@ -1146,13 +1142,7 @@ impl App {
                 };
                 let candidate = self.candidates[index].clone();
                 if !candidate.cleanable {
-                    self.toast = Some((
-                        candidate.scan_only_reason.as_ref().map_or_else(
-                            || "Select this scan-only cache with Space to override".to_owned(),
-                            |reason| format!("Kept: {reason}"),
-                        ),
-                        Instant::now(),
-                    ));
+                    self.toast = Some((scan_only_message(&candidate), Instant::now()));
                     return;
                 }
                 vec![candidate]
@@ -1233,15 +1223,10 @@ impl App {
 
     fn delete_operation(
         &mut self,
-        mut candidates: Vec<CacheCandidate>,
+        candidates: Vec<CacheCandidate>,
         native: Option<NativeResource>,
         tx: &Sender<WorkerMessage>,
     ) {
-        for candidate in &mut candidates {
-            if !candidate.cleanable && self.selected.contains(&candidate.path) {
-                candidate.cleanable = true;
-            }
-        }
         self.phase = Phase::Cleaning;
         self.scan_started = Instant::now();
         self.deleting = outermost(&candidates)
@@ -1267,6 +1252,14 @@ fn is_within(path: &Path, directories: &HashSet<PathBuf>) -> bool {
         .any(|ancestor| directories.contains(ancestor))
 }
 
+/// Why a scan-only cache can be neither selected nor deleted.
+fn scan_only_message(candidate: &CacheCandidate) -> String {
+    candidate.scan_only_reason.as_ref().map_or_else(
+        || "Scan-only: it may hold data that cannot be rebuilt".to_owned(),
+        |reason| format!("Kept: {reason}"),
+    )
+}
+
 /// Unused tagged images are removed from the CLI, where the confirmation can
 /// list every image; the toast says so instead of only refusing.
 fn inspection_only_message(resource: &NativeResource, suffix: &str) -> String {
@@ -1281,9 +1274,6 @@ fn inspection_only_message(resource: &NativeResource, suffix: &str) -> String {
 
 fn risk_reasons(candidate: &CacheCandidate) -> Vec<&'static str> {
     let mut reasons = Vec::new();
-    if !candidate.cleanable {
-        reasons.push("manual override");
-    }
     match candidate.age_days {
         // A note means the entry is safe to remove however recently it was used.
         Some(days) if days < RECENT_DAYS && candidate.protection_note.is_none() => {
@@ -2317,12 +2307,12 @@ fn render_details(frame: &mut Frame, area: Rect, app: &App) {
     let separator = app.ui.separator();
     let action = if !app.candidate_is_current(candidate) {
         Span::styled("Refreshing measurement", Style::default().fg(palette.muted))
-    } else if !candidate.cleanable && !selected {
+    } else if !candidate.cleanable {
         Span::styled(
             if candidate.scan_only_reason.is_some() {
-                "Kept while in use".to_owned()
+                "Kept while in use"
             } else {
-                format!("Space override{separator}scan-only")
+                "Scan-only, never deleted"
             },
             Style::default().fg(palette.muted),
         )
@@ -2996,9 +2986,9 @@ fn render_help(frame: &mut Frame, area: Rect, app: &App) {
             if app.phase == Phase::Scanning {
                 "Measured caches can be deleted while the rest of the scan continues."
             } else if app.ui.unicode {
-                "× override · Docker build cache confirms · — other Docker rows inspect-only."
+                "× scan-only · Docker build cache confirms · — other Docker is inspect-only."
             } else {
-                "x override | Docker build cache confirms | - other Docker rows inspect-only."
+                "x scan-only | Docker build cache confirms | - other Docker is inspect-only."
             },
             Style::default().fg(palette.muted),
         )));
@@ -3832,47 +3822,52 @@ mod tests {
     }
 
     #[test]
-    fn explicitly_selected_scan_only_cache_can_be_overridden() {
+    fn a_scan_only_cache_can_be_neither_selected_nor_deleted() {
         let (_temp, target, mut app) = project_app();
         app.candidates[0].cleanable = false;
-        let (tx, rx) = mpsc::channel();
 
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
-            &tx,
-        );
-        assert!(
-            app.selected.is_empty(),
-            "batch selection must not override policy"
-        );
-
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
-            &tx,
-        );
-        assert_eq!(app.selected.len(), 1);
-
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
-            &tx,
-        );
-        assert_eq!(app.phase, Phase::Confirming);
-        assert!(render_text(&mut app, 80, 24).contains("manual override"));
+        let output = render_text(&mut app, 140, 40);
+        assert!(output.contains("Scan-only, never deleted"), "{output}");
+        for key in [' ', 'a', 'd', 'y'] {
+            press(&mut app, KeyCode::Char(key));
+            assert!(app.selected.is_empty(), "{key:?} selected it");
+            assert_eq!(app.phase, Phase::Ready, "{key:?} started a deletion");
+        }
+        for key in [' ', 'd'] {
+            app.toast = None;
+            press(&mut app, KeyCode::Char(key));
+            let output = render_text(&mut app, 140, 40);
+            assert!(output.contains("cannot be rebuilt"), "{key:?}\n{output}");
+        }
         assert!(target.exists());
+    }
 
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
-            &tx,
-        );
-        assert_eq!(app.phase, Phase::Cleaning);
-        receive_worker(&mut app, &tx, &rx);
+    #[test]
+    fn a_rescan_unselects_a_cache_that_became_scan_only() {
+        let (tx, _rx) = mpsc::channel();
+        for finished in [false, true] {
+            let (_temp, target, mut app) = project_app();
+            press(&mut app, KeyCode::Char(' '));
+            assert_eq!(app.selected.len(), 1);
 
-        assert!(!target.exists());
-        assert_eq!(app.phase, Phase::Ready);
+            let mut candidate = app.candidates[0].clone();
+            candidate.cleanable = false;
+            candidate.scan_only_reason = Some("pinned by /p/rust-toolchain.toml".to_owned());
+            let message = if finished {
+                WorkerMessage::ScanFinished(Ok(ScanReport {
+                    candidates: vec![candidate],
+                    warnings: Vec::new(),
+                }))
+            } else {
+                WorkerMessage::ScanMeasured(candidate)
+            };
+            app.handle_worker(message, &tx);
+
+            assert!(app.selected.is_empty(), "finished: {finished}");
+            press(&mut app, KeyCode::Char('d'));
+            assert_eq!(app.phase, Phase::Ready);
+            assert!(target.exists());
+        }
     }
 
     #[test]
@@ -4585,6 +4580,8 @@ mod tests {
         let mut app = test_app(options());
         app.phase = Phase::Ready;
         app.show_help = true;
+        let output = render_text(&mut app, 140, 40);
+        assert!(output.contains("Docker is inspect-only."), "{output}");
         for (width, height) in [(58, 16), (80, 16), (80, 18), (80, 19), (140, 40)] {
             let output = render_text(&mut app, width, height);
             for expected in ["Press ? or Esc to close", "Quit", "warnings"] {

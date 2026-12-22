@@ -77,9 +77,8 @@ advance, `a` to toggle all visible caches, and `d` to delete the selection or
 focused cache. Use `/` to filter and `Tab` to cycle scopes. Risky batches use a
 single compact `y`/`n` prompt. Press `w` to read what the scan could not check
 and `?` for the complete shortcut guide.
-Catalog entries marked scan-only are excluded from focused deletion, `a` batch
-selection, and CLI cleanup. Select one individually with `Space` to request a
-manual override; `d` then requires confirmation and repeats the safety checks.
+Catalog entries marked scan-only are listed for their size and are never
+selected or deleted, in the TUI or from the CLI.
 Docker build cache participates in the same selection model and always asks for
 confirmation. Docker images, containers, and volumes are inspection-only in
 the TUI; unused tagged images are removed with
@@ -111,7 +110,7 @@ cacheferret docker --fields kind,reclaimable_bytes |
 
 Every scan splits its total by what a routine cleanup would do with it:
 `cleanable_bytes` can go now, `protected_bytes` was used recently or has an
-unknown age, and `scan_only_bytes` is never cleaned automatically. The TUI
+unknown age, and `scan_only_bytes` is never cleaned. The TUI
 header and the text output show the same split.
 
 ## Safety model
@@ -143,13 +142,11 @@ header and the text output show the same split.
 - Targets that need package downloads to restore are identified in scan and
   clean output.
 - Shared stores that can contain or back irreplaceable project state are
-  scan-only and remain excluded from CLI cleanup even with
-  `--include-recent --yes`. The TUI permits deletion only after individual
-  `Space` selection and an explicit override confirmation.
+  scan-only. CacheFerret never deletes them, not even with
+  `--include-recent --yes`.
 - On macOS, CacheFerret recognizes Chrome code-signing clones and strongly
   identified build caches in system temporary storage. Large temporary project
-  workspaces are visible but scan-only because they may contain unique work;
-  they require the same individual TUI override.
+  workspaces are visible but scan-only because they may contain unique work.
 - Temporary caches must remain unchanged between their final measurement and
   deletion. Active writers cause cleanup to stop with a conflict.
 - `--dry-run` follows the same discovery and eligibility policy without
