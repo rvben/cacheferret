@@ -6,11 +6,29 @@ All notable changes to CacheFerret are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.7](https://github.com/rvben/cacheferret/compare/v0.5.6...v0.5.7) - 2026-12-22
+
 ### Changed
 
 - The text output of `scan` and `clean --dry-run` has a `FREES` column. Scripts
   that split that output on tabs need to allow for it; JSON output only gains
   fields.
+
+### Added
+
+- show how much a deletion frees at the least ([4ab0292](https://github.com/rvben/cacheferret/commit/4ab02922738fe08e9afcfb16b4b28c18b76541df))
+- find more JavaScript, Python, Go and native build caches ([6a62ddc](https://github.com/rvben/cacheferret/commit/6a62ddcdc7b1168ea24b10a0841e1320411be22f))
+- find npx, Homebrew, Trivy and Hugging Face caches ([28a4d05](https://github.com/rvben/cacheferret/commit/28a4d0597adfceb4bc9f6ca558ebdd44c8b7147c))
+- split sizes by what can be deleted and explain warnings ([19c7de7](https://github.com/rvben/cacheferret/commit/19c7de729405bf0c796ec6f02f73663a24bb1c81))
+
+### Fixed
+
+- never delete scan-only caches from the interactive view ([9d55e35](https://github.com/rvben/cacheferret/commit/9d55e3514a6eb26cd9985f25d9d61db2d74fcab0))
+- ignore relative XDG_CACHE_HOME and XDG_DATA_HOME ([595d360](https://github.com/rvben/cacheferret/commit/595d360aa348abdcc5ce09a08547724bb73dc39f))
+- keep the unstaged changes that prek saves ([3be2e58](https://github.com/rvben/cacheferret/commit/3be2e584f4ff77239006ea33b00d21bbe3721e64))
+- **schema**: start every example with its command ([db538aa](https://github.com/rvben/cacheferret/commit/db538aabb299adc6040e7598ab40d0a39f872fc9))
+- keep Rust toolchains that projects pin and scan in parallel ([6c1247a](https://github.com/rvben/cacheferret/commit/6c1247a6b5699d17d7bde1c5efa32bb0ec882a4f))
+- release Cargo build locks as soon as a deletion ends ([2bb611c](https://github.com/rvben/cacheferret/commit/2bb611c7bd6cf10c7fb41a1c291df990611484f8))
 
 ## [0.5.6](https://github.com/rvben/cacheferret/compare/v0.5.5...v0.5.6) - 2026-10-19
 
