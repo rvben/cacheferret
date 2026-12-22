@@ -2542,6 +2542,7 @@ fn tool_downloads_are_listed_without_what_cannot_be_rebuilt() {
         (".cache/electron", "electron-cache"),
         (".cache/goimports", "goimports-cache"),
         (".cache/golangci-lint", "golangci-lint-cache"),
+        (".cache/mise", "mise-cache"),
         (".cache/node-gyp", "node-gyp-cache"),
         (".cache/pypoetry/artifacts", "poetry-cache"),
         (".cache/pypoetry/cache", "poetry-cache"),
@@ -2559,6 +2560,7 @@ fn tool_downloads_are_listed_without_what_cannot_be_rebuilt() {
             ("Library/Caches/electron", "electron-cache"),
             ("Library/Caches/goimports", "goimports-cache"),
             ("Library/Caches/golangci-lint", "golangci-lint-cache"),
+            ("Library/Caches/mise", "mise-cache"),
             ("Library/Caches/node-gyp", "node-gyp-cache"),
             ("Library/Caches/pypoetry/artifacts", "poetry-cache"),
             ("Library/Caches/pypoetry/cache", "poetry-cache"),
@@ -2579,6 +2581,29 @@ fn tool_downloads_are_listed_without_what_cannot_be_rebuilt() {
     );
 
     assert_eq!(listed_caches(home.path(), "global"), expected(&caches));
+}
+
+#[test]
+fn a_mise_cache_that_shares_its_directory_with_other_state_is_not_listed() {
+    let home = tempfile::tempdir().unwrap();
+    let mise = home.path().join("tools/mise");
+    let scan = || {
+        let out = Command::new(BIN)
+            .args(["scan", "--scope", "global", "--fields", "kind"])
+            .env("HOME", home.path())
+            .env("PATH", home.path())
+            .env_remove("XDG_CACHE_HOME")
+            .env("MISE_CACHE_DIR", &mise)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    write_all(&mise, &["node/remote_versions"]);
+    assert!(scan().contains("mise-cache"));
+
+    write_all(&mise, &["installs/node/24.0.0/bin/node"]);
+    assert!(!scan().contains("mise-cache"));
 }
 
 #[test]

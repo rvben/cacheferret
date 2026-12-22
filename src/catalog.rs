@@ -570,6 +570,14 @@ pub fn catalog() -> Vec<CatalogEntry> {
             "Directory carrying a valid CACHEDIR.TAG",
             false
         ),
+        entry!("rumdl-cache", "other", Project, "rumdl lint cache", false),
+        entry!(
+            "mise-cache",
+            "other",
+            Global,
+            "mise version lists and tool metadata",
+            true
+        ),
     ]
 }
 
@@ -660,6 +668,7 @@ pub(crate) fn identify_named_cache(path: &Path) -> Option<ProjectKind> {
         ".pytest_cache" => Some(project("pytest-cache", "python", false)),
         ".mypy_cache" => Some(project("mypy-cache", "python", false)),
         ".ruff_cache" => Some(project("ruff-cache", "python", false)),
+        ".rumdl_cache" => Some(project("rumdl-cache", "other", false)),
         ".tox" if has_any_file(parent, &["tox.ini", "pyproject.toml"]) => {
             Some(project("tox-env", "python", true))
         }
@@ -990,6 +999,7 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
             paths.extend([
                 global(mac_caches.join("pip"), "pip-cache", "python", true),
                 global(mac_caches.join("uv"), "uv-cache", "python", true),
+                global(mac_caches.join("mise"), "mise-cache", "other", true),
                 global(mac_caches.join("deno"), "deno-cache", "javascript", true),
                 global(
                     mac_caches.join("ms-playwright"),
@@ -1088,6 +1098,7 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
         paths.extend([
             global(cache.join("pip"), "pip-cache", "python", true),
             global(cache.join("uv"), "uv-cache", "python", true),
+            global(cache.join("mise"), "mise-cache", "other", true),
             global(cache.join("pre-commit"), "pre-commit-cache", "python", true),
             global(cache.join("deno"), "deno-cache", "javascript", true),
             global(cache.join("go-build"), "go-build-cache", "go", false),
@@ -1150,6 +1161,7 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
         ("DENO_DIR", "deno-cache", "javascript", true),
         ("GOCACHE", "go-build-cache", "go", false),
         ("GOMODCACHE", "go-module-cache", "go", true),
+        ("MISE_CACHE_DIR", "mise-cache", "other", true),
         (
             "TF_PLUGIN_CACHE_DIR",
             "terraform-plugin-cache",
@@ -1165,9 +1177,26 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
         }
     }
 
+    paths.retain(|path| path.kind != "mise-cache" || !holds_mise_state(&path.path));
     let mut seen = HashSet::new();
     paths.retain(|path| seen.insert(path.path.clone()));
     paths
+}
+
+/// Whether mise keeps more than its cache in `path`. Its directories can be
+/// configured to be the same one, which then also holds the installed tools,
+/// the settings or the trust decisions.
+fn holds_mise_state(path: &Path) -> bool {
+    [
+        "config.toml",
+        "installs",
+        "plugins",
+        "shims",
+        "tracked-configs",
+        "trusted-configs",
+    ]
+    .iter()
+    .any(|name| path.join(name).exists())
 }
 
 fn safe_dynamic_global_path(variable: &str, path: &Path, home: Option<&Path>) -> bool {
@@ -1186,6 +1215,7 @@ fn safe_dynamic_global_path(variable: &str, path: &Path, home: Option<&Path>) ->
         "DENO_DIR" => leaf.contains("deno"),
         "GOCACHE" => leaf.contains("go-build") || leaf.contains("gocache"),
         "GOMODCACHE" => leaf == "mod" || leaf.contains("gomod"),
+        "MISE_CACHE_DIR" => leaf.contains("mise"),
         "TF_PLUGIN_CACHE_DIR" => leaf.contains("terraform") || leaf.contains("plugin"),
         _ => false,
     }
@@ -1338,6 +1368,34 @@ mod tests {
             Path::new("/var/cache/go-build"),
             None
         ));
+        assert!(safe_dynamic_global_path(
+            "MISE_CACHE_DIR",
+            Path::new("/var/cache/mise"),
+            Some(home)
+        ));
+        assert!(!safe_dynamic_global_path(
+            "MISE_CACHE_DIR",
+            Path::new("/home/developer/.config"),
+            Some(home)
+        ));
+    }
+
+    #[test]
+    fn mise_state_next_to_its_cache_is_noticed() {
+        for state in [
+            "config.toml",
+            "installs",
+            "plugins",
+            "shims",
+            "tracked-configs",
+            "trusted-configs",
+        ] {
+            let mise = tempfile::tempdir().unwrap();
+            fs::create_dir(mise.path().join("node")).unwrap();
+            assert!(!holds_mise_state(mise.path()));
+            fs::create_dir(mise.path().join(state)).unwrap();
+            assert!(holds_mise_state(mise.path()), "{state}");
+        }
     }
 
     #[test]
