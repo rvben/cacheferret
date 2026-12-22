@@ -78,9 +78,9 @@ build a batch while advancing, and `a` operates on the current filtered and
 scoped view.
 
 Background work remains visible and never freezes input. Recognized caches
-appear immediately as sizing rows, completed measurements become browsable as
-they arrive, and rescans preserve the previous workspace until the fresh
-snapshot is ready. Before the user interacts, focus follows the leading
+appear immediately as sizing rows, completed measurements become browsable and
+deletable as they arrive, and rescans preserve the previous workspace until the
+fresh snapshot is ready. Before the user interacts, focus follows the leading
 measured result. Navigation, filtering, or selection transfers focus ownership
 to the user, after which scan updates preserve the focused path while rows
 reorder. Focus never implies cleanup selection, and caches are never selected
@@ -102,27 +102,37 @@ not a decorative wrapper around the CLI.
 
 When global storage is in scope and cache-kind filters are not active, Docker
 inspection runs independently of the filesystem scan. Images, containers,
-volumes, and build cache appear after filesystem cache rows, ordered by
-Docker-reported reclaimable bytes. They use daemon scope, never fake paths,
-and always keep their action visible in compact layouts. Ordinary build cache
-is the only selectable Docker resource; images, containers, volumes, and
-broader internal/frontend build records remain inspection-only. Build-cache
-cleanup always requires confirmation, refreshes Docker's estimate before the
-prompt and immediately before mutation, and runs only
-`docker builder prune --force` without `--all`. Mixed filesystem and
-build-cache selections use one confirmation while keeping their measurements
-separate. Missing, stopped, remote, permission-denied, slow, or malformed
-Docker responses degrade to bounded diagnostics without failing the filesystem
-scan.
+volumes, and build cache can take up to 60 seconds to inspect. A persistent
+"Checking Docker storage..." status keeps that work visible without blocking
+filesystem cleanup. A timeout is labeled explicitly and can be retried with
+`r`; rescanning while inspection is pending reuses the active inspection.
+Images, containers, volumes, and build cache appear after filesystem cache
+rows, ordered by Docker-reported reclaimable bytes. They use daemon scope,
+never fake paths, and always keep their action visible in compact layouts.
+Ordinary build cache is the only selectable Docker resource in the TUI; images,
+containers, volumes, and broader internal/frontend build records are
+inspection-only there. The images row points to
+`cacheferret docker clean --unused-images`, whose confirmation must list each
+image by name and size. Build-cache cleanup always requires confirmation,
+refreshes Docker's estimate before the prompt and immediately before mutation,
+and runs only `docker builder prune --force` without `--all`. Mixed filesystem
+and build-cache selections use one confirmation while keeping their
+measurements separate. Missing, stopped, remote, permission-denied, slow, or
+malformed Docker responses degrade to bounded diagnostics without failing the
+filesystem scan.
 
 ### Storage accounting
 
-The TUI, text, and JSON interfaces distinguish three concepts:
+The TUI, text, and JSON interfaces distinguish four concepts:
 
 - Apparent bytes are logical file lengths, with hard links counted once.
 - Allocated bytes are filesystem blocks attributed to the tree. They are not
   guaranteed reclaimable space because filesystems such as APFS may share
   cloned extents.
+- Exclusive bytes are the allocated blocks that nothing outside the tree shares
+  through clones, snapshots, or hard links. Deleting the tree frees at least
+  these. Where the filesystem or the owning tool does not tell, or part of the
+  tree cannot be read, the value is unknown, never zero.
 - Observed free-space change is sampled around a real deletion. It remains a
   per-filesystem net measurement because concurrent activity, snapshots,
   compression, and delayed reclamation can affect it.
@@ -132,38 +142,62 @@ container.
 
 Native providers report their own total usage and potentially reclaimable
 bytes. Those values remain a separate accounting layer and must not be folded
-into filesystem apparent, allocated, or observed-free-space totals.
+into filesystem apparent, allocated, exclusive, or observed-free-space totals.
 
 ### Deletion and proportional confirmation
 
 Deletion stays direct. With a selection, `d` reviews and deletes the batch;
 without one, it acts on the focused cache. Low-risk cleanup should be one
-keypress. CacheFerret asks for one compact `y`/`n` confirmation only when a
-freshly reviewed operation includes one or more risk signals:
+keypress. CacheFerret asks for one compact `y`/`n` confirmation only when an
+operation includes one or more risk signals in its current scan measurement:
 
 - modified within the last seven days;
 - apparent size of at least 1 GiB;
 - shared/global scope;
-- unknown modification age;
-- restoration that requires another package download; or
-- an individually selected scan-only item requiring a manual override.
+- unknown modification age; or
+- restoration that requires another package download.
 
-Scan-only entries remain excluded from focused deletion, visible-batch
-selection, and CLI cleanup. A user may select one individually with `Space`;
-that deliberate action permits deletion only after the prompt clearly names
-the manual override.
+Scan-only entries can be neither selected nor deleted, in the TUI or from the
+CLI. `Space` and `d` on one say why it is kept, and a rescan drops a selected
+entry that has become scan-only from the selection.
 
-Pressing `d` remeasures the whole operation before deciding whether to prompt.
-Immediately before removal, CacheFerret revalidates each path, filesystem
-identity, containment, kind, ownership markers, and symlink policy. Temporary
-trees that require quiescence must also match their fresh safety fingerprint.
-A changed or unsafe target produces a conflict instead of being removed.
+Pressing `d` uses the measurements already displayed to decide whether to
+prompt, without another tree walk before the prompt or after confirmation.
+Measured rows can be selected and deleted while discovery and sizing continue;
+`a` selects only currently measured, deletable rows in the visible view. Sizing
+rows and unrefreshed warm-start hints remain unavailable for deletion. Late
+scan results must not restore deleted rows or dismiss an active operation.
+Sizes and ages reflect the scan measurement, so reported removed sizes are
+estimates. Immediately before removal, CacheFerret revalidates each path,
+filesystem identity, containment, kind, ownership markers, and symlink policy.
+Temporary trees that require quiescence must also match their scan-time safety
+fingerprint. A changed or unsafe target produces a conflict instead of being
+removed.
 
 Docker build-cache cleanup is deliberately stricter than ordinary low-risk
 directory cleanup because it is shared daemon state and restoration may require
 downloads. It always asks once, even for a small estimate. The CLI equivalent
 is `cacheferret docker clean`; non-interactive callers must use `--yes`, and
 agents can preview the same output contract with `--dry-run`.
+
+Unused-image removal (`docker clean --unused-images`) is CLI-only and never
+batched with anything else. It covers tagged images whose Docker-reported
+container count is zero; an unreadable count keeps the image. The prompt lists
+every image and says that each must be downloaded or rebuilt before use. Each
+confirmed image is checked against a fresh listing immediately before removal
+(same reference, same ID, still no container), and a changed or refused image
+is reported as kept with its reason.
+
+Age protection exists because recent use signals value. Two kinds are exempt
+because that signal does not hold, and the exemption is always shown as a
+reason rather than applied silently:
+
+- Cargo incremental caches. They only speed up the next build of the same
+  code, so removing one never changes a build's result. Removal holds Cargo's
+  own build locks for the profile and is refused while a build holds them.
+- Simulator runtimes superseded by a strictly newer installed runtime for the
+  same platform, when every device on the old runtime is shut down, has a
+  trusted data path, and holds no installed apps.
 
 ### Product boundaries
 
@@ -179,7 +213,19 @@ In scope:
   rapid batch selection.
 - Safe preview and cleanup for scripts.
 - Docker storage inspection plus guarded ordinary build-cache pruning in the
-  TUI, text output, and JSON.
+  TUI, text output, and JSON, and guarded removal of unused tagged images from
+  the CLI.
+- Tool-owned cleanup through the owning tool, never through file deletion:
+  unused rustup toolchains (`rustup toolchain uninstall`), shut-down Xcode
+  simulator devices (`xcrun simctl delete`), and deletable Xcode simulator
+  runtimes (`xcrun simctl runtime delete`). Each is re-inspected immediately
+  before removal and refused when it is in use. A toolchain that a scanned
+  project pins stays listed as scan-only with the pin file as the reason. A pin
+  file that cannot be read protects every toolchain.
+- One size split everywhere (TUI header, text, and JSON): cleanable now,
+  protected as recent, and scan-only, adding up to the total.
+- Every scan warning readable where it is counted: `w` in the TUI, the text
+  output, and `warnings` in JSON.
 - Human-readable terminal output and clispec.dev v0.3 JSON behavior.
 - macOS and Linux on x86_64 and aarch64.
 
@@ -190,13 +236,15 @@ Out of scope unless deliberately designed later:
 - Implicitly or batch-selecting state that may be the only copy of user-created
   artifacts.
 - Treating arbitrary system-temporary contents as caches.
-- Treating Docker storage as ordinary directories; pruning images, containers,
-  volumes, or internal/frontend build records; or running broad system prune.
+- Treating Docker storage as ordinary directories; removing untagged images,
+  containers, volumes, or internal/frontend build records; or running broad
+  system or image prune.
 - Claiming Windows support before discovery rules, terminal behavior, tests,
   and packaging are intentionally supported.
 
 Maven's local repository and the shared renv cache are scan-only because they
-may contain or back state that is not safely reproducible.
+may contain or back state that is not safely reproducible. Hugging Face
+downloads are scan-only because their source can be gated or removed.
 
 ## Brand Commitments
 
@@ -214,15 +262,14 @@ brand claims or declare an unreviewed replacement final.
 - `README.md` documents the public promise, command surface, safety model,
   supported cache catalog, installation methods, and storage terminology.
 - `src/catalog.rs`, `src/scanner.rs`, `src/cleaner.rs`, `src/docker.rs`, and
-  `src/tui.rs` are the
-  behavioral source of truth for recognition, measurement, mutation safety,
-  and the interactive workspace.
+  `src/tui.rs` are the behavioral source of truth for recognition, measurement,
+  mutation safety, and the interactive workspace.
 - `cacheferret schema` and `src/schema.rs` expose the offline machine contract.
 - Unit, integration, PTY, conformance, packaging, and release checks exercise
   the claimed behavior.
-- `docs/native-cleanup.md` records the bounded design for future native cleanup
-  adapters.
-- Version 0.5.0 is published through crates.io, PyPI, GitHub Releases, and the
+- `docs/native-cleanup.md` documents the native cleanup adapters, their
+  boundaries, and the rule for adding another.
+- Releases are published through crates.io, PyPI, GitHub Releases, and the
   Homebrew tap, with native macOS and Linux artifacts described in the README.
 - No testimonials, customer logos, usage analytics, or performance claims are
   approved evidence; future work must not invent them.
@@ -232,7 +279,7 @@ brand claims or declare an unreviewed replacement final.
 1. **Directness is part of safety.** Keep focused deletion immediate while
    preserving rapid keyboard batch selection.
 2. **Guardrails are proportional and contextual.** Apply friction only when a
-   freshly measured operation carries a concrete risk signal.
+   measured operation carries a concrete risk signal.
 3. **Fresh filesystem truth outranks remembered state.** Progressive results
    and warm-start hints improve responsiveness, but mutation always depends on
    current recognition, measurement, and last-moment validation.
@@ -269,7 +316,7 @@ automation. At minimum:
 
 ## Current Distribution
 
-Version 0.5.2 is published on crates.io, PyPI, GitHub Releases, and the Homebrew
+Version 0.5.8 is published on crates.io, PyPI, GitHub Releases, and the Homebrew
 tap. PyPI packages the native Rust executable through Maturin and provides
 macOS and manylinux2014 wheels for Intel and ARM plus an sdist. Tag-driven
 publication fails before building when a required publishing credential is
@@ -284,7 +331,8 @@ successful build.
 - Continue polishing navigation, focus continuity, responsive terminal
   layouts, copy, and visual identity based on real terminal use.
 - Evaluate whether any additional native cleanup class can be bounded as
-  precisely as Docker's ordinary build cache; keep images, containers, and
-  volumes inspection-only until that evidence exists.
+  precisely as Docker's ordinary build cache and unused images or the rustup
+  and simulator kinds; keep containers and volumes inspection-only until that
+  evidence exists.
 - Consider Windows only as a complete platform effort, not merely another
   wheel target.
