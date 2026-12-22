@@ -1110,13 +1110,6 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
             global(cache.join("zig"), "zig-global-cache", "zig", true),
             global(cache.join("composer"), "composer-cache", "php", true),
             global(cache.join("pnpm"), "pnpm-cache", "javascript", true),
-            // Corepack uses the XDG-style path on macOS too.
-            global(
-                cache.join("node/corepack"),
-                "corepack-cache",
-                "javascript",
-                true,
-            ),
             global(cache.join("yarn"), "yarn-cache", "javascript", true),
             global(cache.join("node-gyp"), "node-gyp-cache", "javascript", true),
             global(cache.join("electron"), "electron-cache", "javascript", true),
@@ -1134,6 +1127,14 @@ pub(crate) fn global_paths() -> Vec<GlobalPath> {
         ]);
     }
     if let Some(cache) = &cache {
+        // Corepack uses this path on macOS too. Next to the downloads it keeps
+        // the versions to use by default, which `corepack install -g` sets.
+        paths.extend(parts_of(
+            &cache.join("node/corepack"),
+            &["v1"],
+            "corepack-cache",
+            "javascript",
+        ));
         // The unstaged changes prek sets aside while hooks run are in `patches`.
         paths.extend(parts_of(
             &cache.join("prek"),
