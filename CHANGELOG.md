@@ -6,11 +6,19 @@ All notable changes to CacheFerret are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.8](https://github.com/rvben/cacheferret/compare/v0.5.7...v0.5.8) - 2026-12-22
+
 ### Changed
 
 - The text output of `scan` and `catalog` spells scopes `project` and `global`,
   the way `--scope` and the JSON output do. Scripts that match the capitalized
   names need to allow for it.
+
+### Fixed
+
+- **tui**: keep every footer, dialog and table readable at any size ([14afe4f](https://github.com/rvben/cacheferret/commit/14afe4fd9ab20fe9c06e00c449346feae03482f6))
+- use correct counts, scopes and totals in the command output ([626e462](https://github.com/rvben/cacheferret/commit/626e462592041811d8815a180ed9525aa370efe5))
+- say why simulator storage is kept and ask simctl for each list once ([9a51ac5](https://github.com/rvben/cacheferret/commit/9a51ac54ab8f7c19456c2458d2e592c9f0ef8afd))
 
 ## [0.5.7](https://github.com/rvben/cacheferret/compare/v0.5.6...v0.5.7) - 2026-12-22
 
