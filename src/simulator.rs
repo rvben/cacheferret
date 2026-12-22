@@ -58,41 +58,48 @@ struct Runtime {
     last_used_unix: Option<u64>,
 }
 
-pub(crate) fn plan_devices() -> (Vec<Planned>, Vec<String>) {
-    match query_devices() {
-        Ok(devices) => (devices.iter().filter_map(device_plan).collect(), Vec::new()),
-        Err(unavailable) => (
-            Vec::new(),
-            unavailable
-                .warning("simctl", "simulator devices are not offered")
-                .into_iter()
-                .collect(),
-        ),
+/// The devices and runtimes simctl manages, as far as they are wanted. When
+/// simctl is not installed there are none; when it fails a warning says so.
+///
+/// Each list is asked for once and both at the same time, so an unresponsive
+/// simctl holds a scan up for no longer than one timeout.
+pub(crate) fn plan(wants: &dyn Fn(&str) -> bool) -> (Vec<Planned>, Vec<String>) {
+    let (wants_devices, wants_runtimes) = (wants(DEVICE_KIND), wants(RUNTIME_KIND));
+    let mut planned = Vec::new();
+    let mut warnings = Vec::new();
+    if !wants_devices && !wants_runtimes {
+        return (planned, warnings);
     }
-}
-
-pub(crate) fn plan_runtimes() -> (Vec<Planned>, Vec<String>) {
-    match query_runtimes() {
-        Ok((runtimes, warnings)) => {
-            // Without the device list nothing proves a runtime is unused, so
-            // none is offered as cleanable.
-            let devices = query_devices().ok();
-            (
+    let (devices, runtimes) = std::thread::scope(|scope| {
+        let runtimes = wants_runtimes.then(|| scope.spawn(query_runtimes));
+        let devices = query_devices();
+        let runtimes = runtimes.map(|query| query.join().expect("runtime query panicked"));
+        (devices, runtimes)
+    });
+    if wants_devices {
+        match &devices {
+            Ok(devices) => planned.extend(devices.iter().filter_map(device_plan)),
+            Err(unavailable) => {
+                warnings.extend(unavailable.warning("simctl", "simulator devices are not offered"));
+            }
+        }
+    }
+    match runtimes {
+        Some(Ok((runtimes, notes))) => {
+            let devices = devices.as_deref().ok();
+            planned.extend(
                 runtimes
                     .iter()
-                    .map(|runtime| runtime_plan(runtime, &runtimes, devices.as_deref()))
-                    .collect(),
-                warnings,
-            )
+                    .map(|runtime| runtime_plan(runtime, &runtimes, devices)),
+            );
+            warnings.extend(notes);
         }
-        Err(unavailable) => (
-            Vec::new(),
-            unavailable
-                .warning("simctl", "simulator runtimes are not offered")
-                .into_iter()
-                .collect(),
-        ),
+        Some(Err(unavailable)) => {
+            warnings.extend(unavailable.warning("simctl", "simulator runtimes are not offered"));
+        }
+        None => {}
     }
+    (planned, warnings)
 }
 
 /// Re-query the device and require it to be shut down right now.
@@ -111,7 +118,7 @@ pub(crate) fn resolve_device(candidate: &CacheCandidate) -> Result<Resolved, Str
         return Err(format!(
             "simulator device {} is {}, not shut down",
             device.name,
-            device.state.to_lowercase()
+            state_text(&device)
         ));
     }
     let planned =
@@ -141,7 +148,7 @@ pub(crate) fn resolve_runtime(candidate: &CacheCandidate) -> Result<Resolved, St
         return Err(format!(
             "simulator device {} is {} and uses this runtime",
             running.name,
-            running.state.to_lowercase()
+            state_text(running)
         ));
     }
     let planned = runtime_plan(runtime, &runtimes, Some(&devices));
@@ -203,6 +210,15 @@ fn device_using<'a>(runtime: &Runtime, devices: &'a [Device]) -> Option<&'a Devi
         .find(|device| device.runtime_key == runtime.runtime_identifier && device.state != SHUTDOWN)
 }
 
+/// The device's state within a sentence.
+fn state_text(device: &Device) -> String {
+    if device.state.is_empty() {
+        "in an unknown state".to_owned()
+    } else {
+        device.state.to_lowercase()
+    }
+}
+
 fn device_plan(device: &Device) -> Option<Planned> {
     let home = device.home.as_ref()?;
     Some(Planned {
@@ -216,7 +232,8 @@ fn device_plan(device: &Device) -> Option<Planned> {
         )),
         network_restore: false,
         cleanable: device.state == SHUTDOWN,
-        scan_only_because: None,
+        scan_only_because: (device.state != SHUTDOWN)
+            .then(|| format!("the device is {}, not shut down", state_text(device))),
         pin_files: Default::default(),
         unprotected_because: None,
         sizing: Sizing::Tree {
@@ -236,15 +253,29 @@ fn runtime_plan(runtime: &Runtime, runtimes: &[Runtime], devices: Option<&[Devic
         ),
         _ => runtime_name(&runtime.runtime_identifier),
     };
+    // Without the device list nothing proves a runtime is unused.
+    let kept_because = if !runtime.deletable {
+        Some("simctl reports it as not deletable".to_owned())
+    } else {
+        match devices {
+            None => Some("simctl could not list the devices that may use it".to_owned()),
+            Some(devices) => device_using(runtime, devices).map(|device| {
+                format!(
+                    "simulator device {} is {} and uses it",
+                    device.name,
+                    state_text(device)
+                )
+            }),
+        }
+    };
     Planned {
         kind: RUNTIME_KIND,
         ecosystem: ECOSYSTEM,
         path: runtime.path.clone(),
         label: Some(label),
         network_restore: true,
-        cleanable: runtime.deletable
-            && devices.is_some_and(|devices| device_using(runtime, devices).is_none()),
-        scan_only_because: None,
+        cleanable: kept_because.is_none(),
+        scan_only_because: kept_because,
         pin_files: Default::default(),
         unprotected_because: devices
             .and_then(|devices| superseded(runtime, runtimes, devices, native::has_installed_apps)),

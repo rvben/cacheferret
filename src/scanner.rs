@@ -18,7 +18,7 @@ use crate::native::Planned;
 use crate::rustup::{PinCoverage, ProjectPins};
 use crate::{
     CacheCandidate, CacheScope, DiscoveredCache, DiscoveryEvent, DiscoveryOptions, Error,
-    ScanReport, ScopeFilter, catalog, default_roots, native, rustup,
+    ScanReport, ScopeFilter, catalog, default_roots, native, rustup, simulator,
 };
 
 #[derive(Debug, Clone)]
@@ -97,7 +97,7 @@ where
         if includes_global {
             let scan = &scan;
             measuring.spawn_fifo(move |_| {
-                scan.measure_native(native::plan_simulators(scan.wants_kind));
+                scan.measure_native(simulator::plan(scan.wants_kind));
             });
         }
         for path in priority_paths {

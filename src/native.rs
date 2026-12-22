@@ -139,24 +139,6 @@ pub(crate) fn handles(kind: &str) -> bool {
     )
 }
 
-/// The simulator entries simctl manages. A tool that is not installed
-/// contributes nothing; one that fails contributes a warning.
-pub(crate) fn plan_simulators(wants: &dyn Fn(&str) -> bool) -> (Vec<Planned>, Vec<String>) {
-    let mut planned = Vec::new();
-    let mut warnings = Vec::new();
-    let mut take = |(items, notes): (Vec<Planned>, Vec<String>)| {
-        planned.extend(items);
-        warnings.extend(notes);
-    };
-    if wants(simulator::DEVICE_KIND) {
-        take(simulator::plan_devices());
-    }
-    if wants(simulator::RUNTIME_KIND) {
-        take(simulator::plan_runtimes());
-    }
-    (planned, warnings)
-}
-
 pub(crate) fn discovered(planned: &Planned) -> DiscoveredCache {
     DiscoveredCache {
         kind: planned.kind.to_owned(),
