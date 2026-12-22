@@ -224,7 +224,7 @@ totals.
 | Homebrew | - | downloaded bottles, casks, and sources; installed versions are not touched |
 | AI | - | Hugging Face models and datasets (scan-only) |
 | Security | - | Trivy databases and scan results |
-| Other | any directory with a valid `CACHEDIR.TAG` | - |
+| Other | rumdl, and any directory with a valid `CACHEDIR.TAG` | mise |
 
 Docker build data is intentionally not treated as a directory cache.
 `cacheferret docker` uses `docker system df` to report images, containers,
