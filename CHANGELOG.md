@@ -6,6 +6,12 @@ All notable changes to CacheFerret are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The text output of `scan` and `clean --dry-run` has a `FREES` column. Scripts
+  that split that output on tabs need to allow for it; JSON output only gains
+  fields.
+
 ## [0.5.6](https://github.com/rvben/cacheferret/compare/v0.5.5...v0.5.6) - 2026-10-19
 
 ### Added
